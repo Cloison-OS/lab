@@ -1,0 +1,17 @@
+#cloud-config
+# Seed du banc CloisonOS (nuageinit, image FreeBSD BASIC-CLOUDINIT).
+hostname: @HOSTNAME@
+users:
+  - name: cloison
+    gecos: CloisonOS lab
+    groups: wheel
+    shell: /bin/sh
+    ssh_authorized_keys:
+      - @SSH_KEY@
+    doas: "permit nopass %u"
+ssh_pwauth: false
+package_update: true
+packages:
+  - doas
+runcmd:
+  - sysrc -f /boot/loader.conf boot_multicons=YES console="comconsole,efi" comconsole_speed=115200

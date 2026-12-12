@@ -1,0 +1,119 @@
+#!/bin/bash
+# lab : banc QEMU/KVM pour la préparation de l'image CloisonOS Flex (ADR-0025).
+#
+#   lab image                 décompresse l'image FreeBSD de référence (lecture seule)
+#   lab create <vm> [taille]  disque overlay (défaut 20G), variables UEFI, seed cloud-init
+#   lab seed <vm>             régénère le seed NoCloud (ISO « cidata »)
+#   lab start <vm>            démarre la VM en arrière-plan
+#   lab console <vm>          port série (sortie : Ctrl-] )
+#   lab ssh <vm> [cmd]        SSH par l'interface mgmt (rang 1)
+#   lab stop <vm>             arrêt ACPI propre (kill après 90 s)
+#   lab destroy <vm>          supprime la VM (le disque de référence est conservé)
+#   lab list                  VMs et état
+#
+# Réseau (QEMU user, sans privilège) :
+#   rang 0 vtnet0 = edge (WAN)  10.0.2.0/24, sortie Internet
+#   rang 1 vtnet1 = mgmt        10.0.3.0/24, SSH redirigé sur 127.0.0.1:<port>
+set -euo pipefail
+
+LAB=$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)
+REL=${LAB_RELEASE:-15.2-RELEASE}
+IMG_XZ="$LAB/images/FreeBSD-$REL-amd64-BASIC-CLOUDINIT-zfs.qcow2.xz"
+BASE="$LAB/images/FreeBSD-$REL-amd64-BASIC-CLOUDINIT-zfs.qcow2"
+KEY=${LAB_SSH_KEY:-$HOME/.ssh/cloisonos_lab_ed25519}
+OVMF_CODE=/usr/share/OVMF/OVMF_CODE_4M.fd
+OVMF_VARS=/usr/share/OVMF/OVMF_VARS_4M.fd
+
+die() { echo "lab : $*" >&2; exit 1; }
+vmdir() { [ -n "${1:-}" ] || die "nom de VM manquant"; echo "$LAB/vms/$1"; }
+port_of() { cat "$(vmdir "$1")/ssh.port"; }
+running() { local p; p="$(vmdir "$1")/qemu.pid"; [ -f "$p" ] && kill -0 "$(cat "$p")" 2>/dev/null; }
+
+cmd_image() {
+  [ -f "$BASE" ] && { echo "déjà présent : $BASE"; return; }
+  [ -f "$IMG_XZ" ] || die "image absente : $IMG_XZ"
+  (cd "$LAB/images" && grep "($(basename "$IMG_XZ"))" CHECKSUM.SHA512 | sha512sum -c -) || die "empreinte SHA-512 invalide"
+  xz -dkT0 "$IMG_XZ" && chmod a-w "$BASE" && echo "référence : $BASE"
+}
+
+cmd_seed() {
+  local d; d=$(vmdir "$1"); [ -d "$d" ] || die "VM inconnue : $1"
+  local s="$d/seed"; mkdir -p "$s"
+  local pub; pub=$(cat "$KEY.pub")
+  [ -f "$s/meta-data" ] || printf 'instance-id: %s-%s\nlocal-hostname: %s\n' "$1" "$(date +%s)" "$1" > "$s/meta-data"
+  [ -f "$s/user-data" ] || sed -e "s|@SSH_KEY@|$pub|" -e "s|@HOSTNAME@|$1|" "$LAB/seed/user-data.tmpl" > "$s/user-data"
+  xorriso -as mkisofs -quiet -V cidata -J -R -o "$d/seed.iso" "$s" 2>/dev/null
+  echo "seed : $d/seed.iso"
+}
+
+cmd_create() {
+  local d; d=$(vmdir "$1"); [ -e "$d" ] && die "existe déjà : $d"
+  [ -f "$BASE" ] || cmd_image
+  mkdir -p "$d"
+  qemu-img create -q -f qcow2 -F qcow2 -b "$BASE" "$d/disk.qcow2" "${2:-20G}"
+  cp "$OVMF_VARS" "$d/efivars.fd"
+  # port SSH libre à partir de 2222
+  local p=2222; while ss -Hltn "sport = :$p" | grep -q .; do p=$((p+1)); done
+  echo "$p" > "$d/ssh.port"
+  cmd_seed "$1"
+  echo "VM $1 créée (SSH 127.0.0.1:$p)"
+}
+
+cmd_start() {
+  local d; d=$(vmdir "$1"); [ -d "$d" ] || die "VM inconnue : $1"
+  running "$1" && die "déjà démarrée"
+  local p; p=$(port_of "$1")
+  local run=(bash -c); [ -w /dev/kvm ] || run=(sudo -g kvm -u "$USER" bash -c)
+  "${run[@]}" "qemu-system-x86_64 \
+    -name '$1' -machine q35,accel=kvm -cpu host -smp ${LAB_CPUS:-2} -m ${LAB_MEM:-4096} \
+    -drive if=pflash,format=raw,readonly=on,file=$OVMF_CODE \
+    -drive if=pflash,format=raw,file='$d/efivars.fd' \
+    -drive if=virtio,format=qcow2,file='$d/disk.qcow2',discard=unmap \
+    -drive if=virtio,format=raw,media=cdrom,readonly=on,file='$d/seed.iso' \
+    -netdev user,id=edge,net=10.0.2.0/24 -device virtio-net-pci,netdev=edge \
+    -netdev user,id=mgmt,net=10.0.3.0/24,hostfwd=tcp:127.0.0.1:$p-:22 -device virtio-net-pci,netdev=mgmt \
+    -object rng-random,id=rng0,filename=/dev/urandom -device virtio-rng-pci,rng=rng0 \
+    -display none -vga none \
+    -chardev socket,id=ser0,path='$d/serial.sock',server=on,wait=off,logfile='$d/serial.log',logappend=on \
+    -serial chardev:ser0 \
+    -monitor unix:'$d/monitor.sock',server,nowait \
+    -pidfile '$d/qemu.pid' -daemonize"
+  echo "VM $1 démarrée : lab console $1 | lab ssh $1 (port $p) | journal série $d/serial.log"
+}
+
+cmd_console() {
+  local d; d=$(vmdir "$1"); running "$1" || die "VM arrêtée"
+  echo "Port série de $1 (Ctrl-] pour quitter)"
+  socat -,raw,echo=0,escape=0x1d "UNIX-CONNECT:$d/serial.sock"
+}
+
+cmd_ssh() {
+  local vm=$1; shift; running "$vm" || die "VM arrêtée"
+  exec ssh -i "$KEY" -p "$(port_of "$vm")" -o UserKnownHostsFile="$(vmdir "$vm")/known_hosts" \
+    -o StrictHostKeyChecking=accept-new -o IdentitiesOnly=yes cloison@127.0.0.1 "$@"
+}
+
+cmd_stop() {
+  local d; d=$(vmdir "$1"); running "$1" || { echo "déjà arrêtée"; return; }
+  echo system_powerdown | socat - "UNIX-CONNECT:$d/monitor.sock" >/dev/null
+  for _ in $(seq 90); do running "$1" || { echo "arrêtée"; return; }; sleep 1; done
+  kill "$(cat "$d/qemu.pid")"; echo "arrêt forcé"
+}
+
+cmd_destroy() {
+  local d; d=$(vmdir "$1"); running "$1" && cmd_stop "$1"
+  rm -rf -- "$d"; echo "supprimée : $1"
+}
+
+cmd_list() {
+  for d in "$LAB"/vms/*/; do
+    [ -d "$d" ] || continue; local n; n=$(basename "$d")
+    printf '%-20s %-8s ssh:%s\n' "$n" "$(running "$n" && echo marche || echo arrêt)" "$(cat "$d/ssh.port")"
+  done
+}
+
+c=${1:-}; shift || true
+case "$c" in
+  image|create|seed|start|console|ssh|stop|destroy|list) "cmd_$c" "$@" ;;
+  *) sed -n '2,13p' "$0"; exit 2 ;;
+esac
