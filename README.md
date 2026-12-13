@@ -7,7 +7,7 @@ bin/lab image            # vérifie (SHA-512) et décompresse l'image de référ
 bin/lab create flex0     # disque overlay 20G + UEFI + seed NoCloud
 bin/lab start flex0
 bin/lab console flex0    # port série, Ctrl-] pour quitter
-bin/lab ssh flex0        # utilisateur cloison, clé ~/.ssh/cloisonos_lab_ecdsa384 (ECDSA P-384, ADR-0027)
+bin/lab ssh flex0        # utilisateur cloison, clé ~/.ssh/cloisonos_lab_ecdsa521 (compte de service ECDSA P-521, ADR-0027)
 bin/lab stop flex0
 ```
 
