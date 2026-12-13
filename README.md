@@ -14,3 +14,9 @@ bin/lab stop flex0
 - Rang 0 `vtnet0` = edge (WAN, 10.0.2.0/24) ; rang 1 `vtnet1` = mgmt (10.0.3.0/24, SSH sur 127.0.0.1).
 - Le seed est généré depuis `seed/user-data.tmpl` dans `vms/<vm>/seed/` ; le modifier puis `bin/lab seed <vm>`.
 - `images/` et `vms/` ne sont pas versionnés.
+
+## Contrôles
+
+La CI lance `shellcheck` sur les scripts, puis `ci/smoke.sh`, qui exerce le banc de bout en bout :
+image FreeBSD officielle (empreinte SHA-512 vérifiée), `lab image`, `create`, `start`, connexion SSH
+(version, nom d'hôte, utilisateur), `stop`, `destroy`. Le test se lance aussi en local depuis la racine.
