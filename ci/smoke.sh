@@ -25,7 +25,7 @@ key_dir=$(mktemp -d)
 export LAB_SSH_KEY=$key_dir/key
 ssh-keygen -q -t ecdsa -b 521 -N '' -f "$LAB_SSH_KEY"
 
-# shellcheck disable=SC2329  # appelée par trap EXIT
+# shellcheck disable=SC2317,SC2329  # appelée par trap EXIT
 cleanup() {
   local rc=$?
   if [ "$rc" != 0 ] && [ -f "vms/$VM/serial.log" ]; then
