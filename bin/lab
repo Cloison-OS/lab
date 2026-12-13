@@ -20,7 +20,7 @@ LAB=$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)
 REL=${LAB_RELEASE:-15.2-RELEASE}
 IMG_XZ="$LAB/images/FreeBSD-$REL-amd64-BASIC-CLOUDINIT-zfs.qcow2.xz"
 BASE="$LAB/images/FreeBSD-$REL-amd64-BASIC-CLOUDINIT-zfs.qcow2"
-KEY=${LAB_SSH_KEY:-$HOME/.ssh/cloisonos_lab_ed25519}
+KEY=${LAB_SSH_KEY:-$HOME/.ssh/cloisonos_lab_ecdsa384}
 OVMF_CODE=/usr/share/OVMF/OVMF_CODE_4M.fd
 OVMF_VARS=/usr/share/OVMF/OVMF_VARS_4M.fd
 
