@@ -27,6 +27,9 @@ OVMF_VARS=/usr/share/OVMF/OVMF_VARS_4M.fd
 die() { echo "lab : $*" >&2; exit 1; }
 vmdir() { [ -n "${1:-}" ] || die "nom de VM manquant"; echo "$LAB/vms/$1"; }
 port_of() { cat "$(vmdir "$1")/ssh.port"; }
+# Port HTTPS du poste vers le 443 de l'invité (relais de l'API, cloisonos#20) : SSH + 6221
+# (flex0 : 2222 → 8443). Connexions vues depuis la passerelle 10.0.3.2, plage d'administration.
+https_of() { echo $(( $(port_of "$1") + 6221 )); }
 running() { local p; p="$(vmdir "$1")/qemu.pid"; [ -f "$p" ] && kill -0 "$(cat "$p")" 2>/dev/null; }
 
 cmd_image() {
@@ -63,6 +66,7 @@ cmd_start() {
   local d; d=$(vmdir "$1"); [ -d "$d" ] || die "VM inconnue : $1"
   running "$1" && die "déjà démarrée"
   local p; p=$(port_of "$1")
+  local h; h=$(https_of "$1")
   local run=(bash -c); [ -w /dev/kvm ] || run=(sudo -g kvm -u "$USER" bash -c)
   "${run[@]}" "qemu-system-x86_64 \
     -name '$1' -machine q35,accel=kvm -cpu host -smp ${LAB_CPUS:-2} -m ${LAB_MEM:-4096} \
@@ -71,14 +75,14 @@ cmd_start() {
     -drive if=virtio,format=qcow2,file='$d/disk.qcow2',discard=unmap \
     -drive if=virtio,format=raw,media=cdrom,readonly=on,file='$d/seed.iso' \
     -netdev user,id=edge,net=10.0.2.0/24 -device virtio-net-pci,netdev=edge \
-    -netdev user,id=mgmt,net=10.0.3.0/24,hostfwd=tcp:127.0.0.1:$p-:22 -device virtio-net-pci,netdev=mgmt \
+    -netdev user,id=mgmt,net=10.0.3.0/24,hostfwd=tcp:127.0.0.1:$p-:22,hostfwd=tcp:127.0.0.1:$h-:443 -device virtio-net-pci,netdev=mgmt \
     -object rng-random,id=rng0,filename=/dev/urandom -device virtio-rng-pci,rng=rng0 \
     -display none -vga none \
     -chardev socket,id=ser0,path='$d/serial.sock',server=on,wait=off,logfile='$d/serial.log',logappend=on \
     -serial chardev:ser0 \
     -monitor unix:'$d/monitor.sock',server,nowait \
     -pidfile '$d/qemu.pid' -daemonize"
-  echo "VM $1 démarrée : lab console $1 | lab ssh $1 (port $p) | journal série $d/serial.log"
+  echo "VM $1 démarrée : lab console $1 | lab ssh $1 (port $p) | HTTPS 127.0.0.1:$h → 443 | journal série $d/serial.log"
 }
 
 cmd_console() {
