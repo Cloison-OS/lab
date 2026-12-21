@@ -67,6 +67,9 @@ cmd_start() {
   running "$1" && die "déjà démarrée"
   local p; p=$(port_of "$1")
   local h; h=$(https_of "$1")
+  # Redirections supplémentaires vers la carte edge (WAN), facultatives : vms/<nom>/hostfwd.edge,
+  # une règle QEMU par ligne (ex. udp::500-:500 pour une terminaison IKEv2 de banc).
+  local e=""; [ -f "$d/hostfwd.edge" ] && e=$({ grep -v -E '^[[:space:]]*(#|$)' "$d/hostfwd.edge" || true; } | sed 's/^/,hostfwd=/' | tr -d '\n')
   local run=(bash -c); [ -w /dev/kvm ] || run=(sudo -g kvm -u "$USER" bash -c)
   "${run[@]}" "qemu-system-x86_64 \
     -name '$1' -machine q35,accel=kvm -cpu host -smp ${LAB_CPUS:-2} -m ${LAB_MEM:-4096} \
@@ -74,7 +77,7 @@ cmd_start() {
     -drive if=pflash,format=raw,file='$d/efivars.fd' \
     -drive if=virtio,format=qcow2,file='$d/disk.qcow2',discard=unmap \
     -drive if=virtio,format=raw,media=cdrom,readonly=on,file='$d/seed.iso' \
-    -netdev user,id=edge,net=10.0.2.0/24 -device virtio-net-pci,netdev=edge \
+    -netdev user,id=edge,net=10.0.2.0/24$e -device virtio-net-pci,netdev=edge \
     -netdev user,id=mgmt,net=10.0.3.0/24,hostfwd=tcp:127.0.0.1:$p-:22,hostfwd=tcp:127.0.0.1:$h-:443 -device virtio-net-pci,netdev=mgmt \
     -object rng-random,id=rng0,filename=/dev/urandom -device virtio-rng-pci,rng=rng0 \
     -display none -vga none \
