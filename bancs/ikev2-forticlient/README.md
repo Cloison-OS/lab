@@ -35,5 +35,26 @@ Objectif : vérifier, **en UDP et avant tout développement TCP**, que FortiClie
    - journal de FortiClient.
 4. Côté serveur : `swanctl --list-sas` et le journal de charon. Ils indiquent les attributs reçus et envoyés et les algorithmes négociés.
 
-## Résultats
-À consigner ici : version de FortiClient, attributs appliqués, méthodes d'authentification acceptées (certificat, EAP, RFC 4739), algorithmes négociés, écarts.
+## Résultats (2026-12-21, FortiClient VPN gratuit 7.4.3, strongSwan 6.2.0)
+1. **Mode configuration : levé côté serveur.**
+   - FortiClient demande adresse, masque, sous-réseaux, DNS et domaine, avec leurs équivalents IPv6, même quand son profil désactive le mode configuration.
+   - strongSwan répond : `CPRP(ADDR DNS MASK SUBNET DOMAIN)`.
+   - La limite constatée avec Libreswan (adresse seule, sans masque) ne se pose pas avec strongSwan.
+2. **Algorithmes :** IKE AES-256-GCM, PRF SHA-512, ECP-384 ; ESP AES-256-GCM avec PFS ECP-384, encapsulé en UDP 4500. Tout est conforme à l'ADR-0009.
+3. **Certificat serveur, contraintes propres à FortiClient :**
+   - **ECDSA non validé** : avec un certificat serveur ECDSA P-384, FortiClient échoue sans même lancer sa validation de certificat ;
+   - **clé RSA nécessaire** ;
+   - **contrôle du sujet** (`cert_subjectcheck`) : le CN doit être égal à l'identité attendue du pair (`peerid`) ; les noms alternatifs ne suffisent pas ;
+   - **autorité de confiance** dans le magasin de l'**ordinateur local**, pas celui de l'utilisateur, car le moteur IPsec tourne en service système.
+4. **Signature IKEv2 : méthode 1 seulement** (RSA avec SHA-1, RFC 7296), dans les deux sens. FortiClient n'envoie pas `SIGNATURE_HASH_ALGORITHMS` (RFC 7427), constat confirmé pour la version gratuite.
+
+**Décision (porteur, 2026-12-21, ADR-0009) :** RFC 7427 obligatoire, méthode 1 refusée sans exception. **FortiClient VPN gratuit n'est pas pris en charge.** La configuration [swanctl.conf](swanctl.conf) l'applique (`auth = pubkey-sha256-sha384-sha512`). Le banc reste une référence d'interopérabilité pour le mode configuration et, plus tard, pour TCP (RFC 9329).
+
+**Contraintes du poste rencontrées :**
+- ports UDP 500 et 4500 occupés par le service IKE de Windows (IKEEXT), à arrêter pendant le banc en mode réseau miroir ;
+- réglage `ip_unprivileged_port_start=500` dans WSL.
+
+**Restent à vérifier :**
+- la prise en charge de la RFC 7427 par FortiClient sous licence (géré par EMS) ;
+- les clients macOS, iOS et Android ;
+- la révocation : les listes de l'organisation étaient injoignables depuis le banc. strongSwan a accepté les certificats sans vérifier leur révocation ; en production, révocation stricte, avec des points de distribution joignables.
