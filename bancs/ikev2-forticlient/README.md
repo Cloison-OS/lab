@@ -44,9 +44,11 @@ Objectif : vérifier, **en UDP et avant tout développement TCP**, que FortiClie
 3. **Certificat serveur, contraintes propres à FortiClient :**
    - **ECDSA non validé** : avec un certificat serveur ECDSA P-384, FortiClient échoue sans même lancer sa validation de certificat ;
    - **clé RSA nécessaire** ;
-   - **contrôle du sujet** (`cert_subjectcheck`) : le CN doit être égal à l'identité attendue du pair (`peerid`) ; les noms alternatifs ne suffisent pas ;
+   - **contrôle du sujet** (`cert_subjectcheck`) : il échoue quand la passerelle est désignée par une **adresse IP** dans le profil, que le CN soit l'adresse ou le nom attendu. Les noms alternatifs ne sont pas pris en compte. La passerelle doit sans doute être désignée par un nom égal au CN (non vérifié, essais arrêtés) ;
    - **autorité de confiance** dans le magasin de l'**ordinateur local**, pas celui de l'utilisateur, car le moteur IPsec tourne en service système.
 4. **Signature IKEv2 : méthode 1 seulement** (RSA avec SHA-1, RFC 7296), dans les deux sens. FortiClient n'envoie pas `SIGNATURE_HASH_ALGORITHMS` (RFC 7427), constat confirmé pour la version gratuite.
+
+**Essais arrêtés le 2026-12-21** : FortiClient VPN gratuit ne gère pas les signatures et empreintes des RFC récentes (RFC 7427, SHA-2). Il est hors d'usage pour CloisonOS, et les contraintes restantes ne changent pas la décision.
 
 **Décision (porteur, 2026-12-21, ADR-0009) :** RFC 7427 obligatoire, méthode 1 refusée sans exception. **FortiClient VPN gratuit n'est pas pris en charge.** La configuration [swanctl.conf](swanctl.conf) l'applique (`auth = pubkey-sha256-sha384-sha512`). Le banc reste une référence d'interopérabilité pour le mode configuration et, plus tard, pour TCP (RFC 9329).
 
