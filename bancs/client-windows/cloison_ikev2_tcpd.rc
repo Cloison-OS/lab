@@ -1,0 +1,23 @@
+#!/bin/sh
+# Relais IKEv2 sur TCP (RFC 9329) du banc : TCP 4500 -> charon UDP 127.0.0.1:4500.
+# Compte sans privilège (nobody), relancé par daemon(8) s'il s'arrête, journal dans syslog.
+# Installation : /usr/local/etc/rc.d/cloison_ikev2_tcpd, puis sysrc cloison_ikev2_tcpd_enable=YES.
+#
+# PROVIDE: cloison_ikev2_tcpd
+# REQUIRE: NETWORKING strongswan
+# KEYWORD: shutdown
+
+. /etc/rc.subr
+
+name=cloison_ikev2_tcpd
+rcvar=cloison_ikev2_tcpd_enable
+load_rc_config $name
+: ${cloison_ikev2_tcpd_enable:=NO}
+: ${cloison_ikev2_tcpd_listen:=0.0.0.0:4500}
+: ${cloison_ikev2_tcpd_charon:=127.0.0.1:4500}
+
+pidfile=/var/run/${name}.pid
+command=/usr/sbin/daemon
+command_args="-f -r -S -T ${name} -u nobody -P ${pidfile} /usr/local/sbin/cloison-ikev2-tcpd server --listen ${cloison_ikev2_tcpd_listen} --charon ${cloison_ikev2_tcpd_charon}"
+
+run_rc_command "$1"

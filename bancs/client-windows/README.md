@@ -23,7 +23,7 @@ Empreintes SHA-256 des certificats (forme DER) :
 Le profil TCP vise le port 4500 et non 443. QEMU sans privilège ne peut pas ouvrir un port inférieur à 1024 sur le poste. Le port 443 reste la valeur par défaut du client.
 
 ## Préparation de la passerelle (`ike0`)
-1. `vms/ike0/hostfwd.edge` :
+1. `vms/ike0/hostfwd.edge` (hors versionnement) :
    - TCP : `tcp::4500-:4500` ;
    - UDP, pour le profil `banc-udp` seulement : `udp::500-:500` et `udp::4500-:4500`. Il faut aussi le réglage temporaire `sysctl net.ipv4.ip_unprivileged_port_start=500` dans WSL, et l'arrêt d'IKEEXT sur le poste (voir [ikev2-forticlient](../ikev2-forticlient/README.md)).
 2. `lab start ike0`. strongSwan, `ipsec` et l'alias `192.168.99.1/32` sur `lo0` y sont déjà (banc lab#2).
@@ -34,7 +34,22 @@ Le profil TCP vise le port 4500 et non 443. QEMU sans privilège ne peut pas ouv
    - [swanctl.conf](swanctl.conf) dans `conf.d/nomade.conf`.
 
    Retirer `conf.d/` du banc FortiClient, puis `swanctl --load-all`.
-4. Pour le TCP, lancer `cloison-ikev2-tcpd server --listen 0.0.0.0:4500 --charon 127.0.0.1:4500`. Le relais est construit pour FreeBSD depuis helpers (`cloison_ikev2_tcpd`).
+4. Relais TCP, construit sur `ike0` depuis helpers (`cloison_ikev2_tcpd`), avec la chaîne épinglée par `rust-toolchain.toml` (rustup du paquet `rustup-init`) :
+   ```sh
+   cargo build --locked --release && cargo test --locked --release
+   doas install -m 555 target/release/cloison-ikev2-tcpd /usr/local/sbin/
+   doas install -m 555 cloison_ikev2_tcpd.rc /usr/local/etc/rc.d/cloison_ikev2_tcpd
+   doas sysrc cloison_ikev2_tcpd_enable=YES && doas service cloison_ikev2_tcpd start
+   ```
+   Le service [cloison_ikev2_tcpd.rc](cloison_ikev2_tcpd.rc) tourne sous `nobody`, est relancé par `daemon(8)` et journalise dans syslog.
+5. **Pare-feu Hyper-V du poste** (mode réseau miroir de WSL) : l'entrée vers WSL est bloquée par défaut. En administrateur, sur le poste :
+   ```powershell
+   New-NetFirewallHyperVRule -Name CloisonBancTCP4500 -DisplayName 'CloisonOS banc client Windows (TCP 4500)' `
+       -Direction Inbound -VMCreatorId '{40E0AC32-46A5-438A-A0B2-2B479E8F2E90}' -Protocol TCP -LocalPorts 4500 -Action Allow
+   ```
+   À retirer après le banc : `Remove-NetFirewallHyperVRule -Name CloisonBancTCP4500`.
+
+État au 2026-12-22 : étapes 1 à 4 faites sur `ike0`. Le banc FortiClient y est archivé sous `/root/banc-forticlient-2026-12-21/`. Le relais est construit depuis helpers `a69ea03` avec rustc 1.100.1, et ses tests passent. Le binaire est PIE avec BIND_NOW. TCP 4500 répond depuis WSL et depuis `127.0.0.1` sous Windows. Depuis l'adresse LAN, il ne répond qu'une fois la règle de l'étape 5 posée.
 
 ## Préparation de la VM Windows
 1. Fichier `hosts` (`C:\Windows\System32\drivers\etc\hosts`) : `<adresse LAN du poste qui héberge ike0>  ike0.banc.cloisonos`.
