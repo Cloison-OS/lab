@@ -1,0 +1,7 @@
+{
+  "name": "banc-udp",
+  "gateway": "ike0.banc.cloisonos",
+  "transport": "udp",
+  "ca": "autorite-banc.crt",
+  "remote_ts": ["192.168.99.0/24"]
+}
