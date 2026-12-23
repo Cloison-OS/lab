@@ -1,0 +1,24 @@
+#cloud-config
+hostname: interop-linux
+fqdn: interop-linux.banc.cloisonos
+manage_etc_hosts: true
+ssh_pwauth: false
+disable_root: true
+users:
+  - name: essai
+    gecos: Banc interop
+    groups: [wheel]
+    shell: /bin/bash
+    sudo: "ALL=(ALL) NOPASSWD:ALL"
+    lock_passwd: true
+    ssh_authorized_keys:
+      - <clé publique SSH du porteur>
+package_update: true
+packages:
+  - libreswan
+  - hyperv-daemons
+  - policycoreutils-python-utils
+  - tcpdump
+  - iperf3
+runcmd:
+  - [ systemctl, enable, --now, hypervkvpd.service ]
