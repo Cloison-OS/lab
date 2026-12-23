@@ -12,6 +12,7 @@ Objectif : essayer le client Windows de CloisonOS (pré-version `v0.0.1-rc.1` et
 | `profils/banc-tcp/` | profil TCP : passerelle `ike0.banc.cloisonos`, port TCP 14450, réseau `192.168.99.0/24` |
 | `profils/banc-udp/` | même profil en UDP (500 et 4500) |
 | `FREEBSD-LO0-CSUM.md` | défaut du noyau FreeBSD : réponse corrompue après de l'ESP-in-UDP reçu par `lo0` ; brouillon de rapport |
+| `unbound-banc.conf` | résolveur DNS de la passerelle (`local-unbound`) : zones `cloison.internal` et `client.test`, joint à travers le tunnel |
 | `swanctl.conf` | terminaison sur `ike0` : connexion `nomade`, pools IPv4 `10.99.1.0/24` et IPv6 `fd99:0:0:1::/64` |
 
 Empreintes SHA-256 des certificats (forme DER) :
@@ -76,6 +77,21 @@ VM Windows ──TCP 14450──▶ poste (portproxy) ──▶ 127.0.0.1:4500 (
 - étapes 1 à 6 faites. Le banc FortiClient y est archivé sous `/root/banc-forticlient-2026-12-21/`.
 - Relais construit sur `ike0` depuis la branche de helpers#8, avec rustc 1.100.1. Ses tests passent sous FreeBSD. Le binaire est PIE avec BIND_NOW.
 - Après un redémarrage d'`ike0` reviennent seuls : l'alias `127.0.0.2`, le délestage désactivé sur `lo0`, le relais avec `--source 127.0.0.2`, et charon.
+
+## DNS dans le tunnel (client-windows#12)
+- **Passerelle** : `local-unbound`, du système de base de FreeBSD, avec [unbound-banc.conf](unbound-banc.conf) installé dans `/var/unbound/unbound.conf`, puis `sysrc local_unbound_enable=YES`.
+  - Il écoute sur `192.168.99.1`, l'adresse DNS annoncée aux clients.
+  - Il ne répond qu'aux adresses virtuelles (`10.99.1.0/24`) et à la passerelle.
+  - Il sert la zone par défaut **`cloison.internal`** : `icmp.cloison.internal` désigne la sonde `203.0.113.254`.
+  - Il sert aussi la zone simulée d'un client, **`client.test`** (RFC 2606).
+- **Sonde de l'ADR-0006** : alias `203.0.113.254/32` sur `lo0` (`sysrc ifconfig_lo0_alias2="inet 203.0.113.254/32"`). Elle est ajoutée à `local_ts` dans [swanctl.conf](swanctl.conf) et à `remote_ts` dans les profils du banc.
+- **Attributs envoyés** : DNS `192.168.99.1`, domaines `cloison.internal` et `client.test` (attribut 25, `INTERNAL_DNS_DOMAIN`).
+- **Essai du 2026-12-23**, depuis la VM et à travers le tunnel, avec `Resolve-DnsName … -Server 192.168.99.1` :
+  - `icmp.cloison.internal` → `203.0.113.254` ;
+  - `intranet.client.test` → `192.168.99.1` ;
+  - ping de la sonde : 2 à 5 ms.
+
+  Sans serveur explicite, le DNS du poste ne résout pas encore ces noms : la partie client reste à faire (client-windows#12).
 
 ## Préparation de la VM Windows
 VM utilisée : Windows 11 Pro sous Hyper-V (génération 2, démarrage sécurisé, TPM), sur le commutateur « Default Switch ». Compte administrateur local `essai`, dont le mot de passe est dans le gestionnaire de mots de passe du porteur. Les commandes passent par PowerShell Direct depuis le poste (`Invoke-Command -VMName`).
