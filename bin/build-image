@@ -59,6 +59,7 @@ for t in ansible-playbook qemu-img socat xorriso sha256sum git; do
 done
 
 mkdir -p "$OUT"
+OUT=$(cd "$OUT" && pwd -P) LOG=$OUT/$(basename "$LOG")   # chemin réel, si exports/ est un lien
 exec > >(exec tee -a "$LOG") 2>&1
 T0=$(date +%s)
 step() { echo; echo "== [$(date -u +%H:%M:%S) +$(( $(date +%s) - T0 )) s] $*"; }
