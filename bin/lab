@@ -93,13 +93,30 @@ cmd_start() {
     v="-vga none -device VGA,bus=pcie.0,addr=0x0f"
     [ -n "$res" ] && v="$v,edid=on,xres=${res%x*},yres=${res#*x}"
   fi
+  # Disques supplémentaires, facultatifs : vms/<nom>/disks.extra, une ligne par disque qcow2,
+  # « <numéro de série> <chemin> [ro] ». Le numéro de série nomme le disque dans l'invité
+  # (/dev/diskid/DISK-<série>) ; ro l'attache en lecture seule. Ils sont placés après les autres
+  # périphériques PCI (emplacements 0x10 et suivants) : le micrologiciel démarre toujours sur
+  # disk.qcow2, et l'invité les voit après lui (vtbd2…), même si l'un d'eux porte aussi un pool zroot.
+  local x="" serial file mode slot=16
+  if [ -f "$d/disks.extra" ]; then
+    while read -r serial file mode; do
+      case "$serial" in ''|'#'*) continue ;; esac
+      [[ "$serial" =~ ^[A-Za-z0-9-]+$ ]] || die "disks.extra : numéro de série invalide : $serial"
+      if [ ! -f "$file" ] || [[ "$file" == *"'"* ]]; then die "disks.extra : disque absent ou nom invalide : $file"; fi
+      case "${mode:-}" in ro) mode=",readonly=on" ;; '') mode=",discard=unmap" ;; *) die "disks.extra : mode inconnu : $mode" ;; esac
+      x="$x -drive if=none,id=x$serial,format=qcow2,file='$file'$mode -device virtio-blk-pci,drive=x$serial,serial=$serial,addr=$(printf '0x%x' "$slot")"
+      slot=$((slot + 1))
+      [ "$slot" -lt 31 ] || die "disks.extra : trop de disques"
+    done < "$d/disks.extra"
+  fi
   local run=(bash -c); [ -w /dev/kvm ] || run=(sudo -g kvm -u "$USER" bash -c)
   "${run[@]}" "qemu-system-x86_64 \
     -name '$1' -machine q35,accel=kvm -cpu host -smp ${LAB_CPUS:-2} -m ${LAB_MEM:-4096} \
     -drive if=pflash,format=raw,readonly=on,file=$OVMF_CODE \
     -drive if=pflash,format=raw,file='$d/efivars.fd' \
     -drive if=virtio,format=qcow2,file='$d/disk.qcow2',discard=unmap \
-    -drive if=virtio,format=raw,media=cdrom,readonly=on,file='$d/seed.iso' \
+    -drive if=virtio,format=raw,media=cdrom,readonly=on,file='$d/seed.iso'$x \
     $s \
     -netdev user,id=edge,net=10.0.2.0/24$e -device virtio-net-pci,netdev=edge \
     -netdev user,id=mgmt,net=10.0.3.0/24,hostfwd=tcp:127.0.0.1:$p-:22,hostfwd=tcp:127.0.0.1:$h-:443 -device virtio-net-pci,netdev=mgmt \

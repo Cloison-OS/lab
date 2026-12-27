@@ -8,13 +8,15 @@
 #   3. flex.yml sur img0, inventaire de construction (build : inventories/image) :
 #      finalize retire SSH, puis généralise l'image (build#25) : état propre à img0 effacé ou
 #      régénéré au premier démarrage de l'instance, compte de la construction retiré en toute
-#      fin, blocs libres rendus au disque (zpool trim, discard=unmap de bin/lab), contrôles
-#      bloquants compris ;
-#   4. arrêt de img0 par ACPI (bin/lab stop), sans SSH ni compte : l'écriture de la graine
-#      d'entropie et l'enregistrement d'arrêt sont coupés pour ce dernier arrêt ;
-#   5. export (build : scripts/export-image.sh) : qcow2 compressé aplati, vhdx en option,
-#      manifeste, SHA256SUMS. La signature est faite ensuite, hors ligne, par le porteur
-#      (build : scripts/sign-image.sh). Rien n'est publié.
+#      fin, contrôles bloquants compris ; enfin, la racine généralisée est recopiée sur le
+#      disque de l'image (build#33, build#34), disque neuf attaché à img0 dès sa création
+#      (numéro de série cloison-image) : nouvelle table GPT, nouveau pool, seuls les blocs
+#      vivants écrits ;
+#   4. arrêt de img0 par ACPI (bin/lab stop), sans SSH ni compte ;
+#   5. export du disque de l'image (build : scripts/export-image.sh) : qcow2 compressé, vhdx
+#      en option, manifeste, SHA256SUMS. Le disque de la construction n'est pas exporté. La
+#      signature est faite ensuite, hors ligne, par le porteur (build : scripts/sign-image.sh).
+#      Rien n'est publié.
 # Journal de construction conservé avec l'image : exports/CloisonOS-Flex-<version>/.
 #
 # Usage : bin/build-image [--version <x.y.z[-suffixe]>] [--vhdx] [--keep-vm] [--allow-dirty]
@@ -30,6 +32,7 @@ set -euo pipefail
 LAB=$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)
 LABCMD=$LAB/bin/lab
 VM=img0          # nom fixé par l'inventaire de construction (build : inventories/image)
+IMAGE_SERIAL=cloison-image   # disque de l'image, reconnu par finalize (cloison_image_disk_serial)
 BUILDER=build0
 REL=${LAB_RELEASE:-15.2-RELEASE}
 BUILD=$(readlink -f "${CLOISON_BUILD:-$HOME/cloisonos/github/build}")
@@ -45,7 +48,7 @@ while [ $# -gt 0 ]; do
     --vhdx) VHDX=1; shift ;;
     --keep-vm) KEEP=1; shift ;;
     --allow-dirty) DIRTY=1; shift ;;
-    *) sed -n '20,27p' "$0"; exit 2 ;;
+    *) sed -n '22,29p' "$0"; exit 2 ;;
   esac
 done
 echo "$VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$' || die "version invalide : $VERSION"
@@ -128,6 +131,12 @@ wait_ssh "$BUILDER" true
 
 step "VM neuve $VM depuis l'image FreeBSD $REL officielle"
 "$LABCMD" create "$VM" 20G
+# Disque de l'image : neuf, vide, de la même taille ; finalize y recopie la racine généralisée.
+IMAGE_DISK=$LAB/vms/$VM/image.qcow2
+vsize() { qemu-img info "$1" | sed -n 's/^virtual size: .*(\([0-9]*\) bytes)$/\1/p' | head -n 1; }
+qemu-img create -q -f qcow2 "$IMAGE_DISK" "$(vsize "$LAB/vms/$VM/disk.qcow2")"
+[ "$(vsize "$IMAGE_DISK")" = "$(vsize "$LAB/vms/$VM/disk.qcow2")" ] || die "disque de l'image : taille différente de celle de $VM"
+echo "$IMAGE_SERIAL $IMAGE_DISK" > "$LAB/vms/$VM/disks.extra"
 "$LABCMD" start "$VM"
 # nuageinit a fini : doas installé, console série inscrite dans loader.conf (runcmd du seed),
 # plus aucun processus nuageinit (le motif entre crochets ne se reconnaît pas lui-même).
@@ -160,9 +169,10 @@ stop_out=$("$LABCMD" stop "$VM")
 echo "$stop_out"
 [ "$stop_out" = "arrêtée" ] || die "$VM ne s'est pas arrêtée proprement ($stop_out)"
 
-step "Export"
+step "Export du disque de l'image"
 x=(); [ "$VHDX" = 1 ] && x=(--vhdx)
-"$BUILD/scripts/export-image.sh" "${x[@]}" --info "$INFO" "$LAB/vms/$VM/disk.qcow2" "$OUT" "$NAME"
+"$BUILD/scripts/export-image.sh" "${x[@]}" --info "$INFO" --base "$LAB/images/FreeBSD-$REL-amd64-BASIC-CLOUDINIT-zfs.qcow2" \
+  "$IMAGE_DISK" "$OUT" "$NAME"
 rm -f "$INFO"
 # Console de la construction, avec le journal (hors SHA256SUMS, comme lui).
 cp "$LAB/vms/$VM/serial.log" "$OUT/$NAME-serial.log"
