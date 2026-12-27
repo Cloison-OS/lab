@@ -25,7 +25,18 @@ jobs:
 
       # shellcheck est fourni par l'image du runner.
       - name: shellcheck
-        run: shellcheck bin/lab bin/build-image bin/essai-image ci/smoke.sh
+        run: shellcheck bin/lab bin/build-image bin/essai-image bin/attaque-api ci/smoke.sh
+
+      # Outil de test du jeu d'attaques (lab#19) : bibliothèque standard seulement ; Go est fourni
+      # par l'image du runner.
+      - name: attaque-api-outil (gofmt, go vet)
+        working-directory: outils/attaque-api
+        env:
+          GOTOOLCHAIN: local
+        run: |
+          go version
+          test -z "$(gofmt -l .)"
+          go vet ./...
 
       # Fonction TOTP de l'essai d'image (parcours de cloisonos#17) : vecteurs de la RFC 6238, SHA-1 et SHA-256.
       - name: essai-image, TOTP

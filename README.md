@@ -110,8 +110,58 @@ bin/essai-image --cli ./cloison-linux-e2e exports/…           # avec la CLI (b
 - VM `essai` et `essai-outil`, ports à partir de 2322 (`LAB_PORT_MIN`) pour ne pas croiser ceux du banc. Durée : environ 4 min, surtout la préparation de la VM d'outillage (paquets) ; le parcours en prend une, dont les attentes de période TOTP (anti-rejeu).
 - **Hors CI** : l'image n'existe que sur le banc (construite par `bin/build-image`, ni publiée ni en cache) ; la CI vérifie le script (`shellcheck`) et la fonction TOTP (vecteurs de la RFC 6238, SHA-1 et SHA-256).
 
+## Jeu d'attaques de l'API (lab#19)
+
+À chaque livraison de l'API, pendant les essais, un jeu d'attaques typiques par route vérifie la sécurité, les limites de débit et la robustesse (ADR-0038, révision du 2026-12-27). Piloté de l'extérieur comme l'essai, sans SSH :
+
+```sh
+bin/attaque-api --outil <attaque-api-outil> exports/CloisonOS-Flex-<version>   # instance neuve « att »
+bin/attaque-api --outil … --instance essai              # VM gardée par essai-image --garder-vm
+bin/attaque-api --outil … --famille json --famille web exports/…   # familles choisies
+LAB_BANC=~/cloisonos/lab bin/attaque-api …              # depuis un worktree : banc du clone principal
+```
+
+- **Instance neuve** (défaut) : VM `att` sur une copie de l'export (SHA256SUMS vérifié, export jamais modifié, empreinte revérifiée à la fin), seed propre (instance et nom d'hôte tirés au hasard), puis, à la console, le parcours du compte initial et la création du compte d'administration `att-admin` (mêmes invites que l'essai, variables `PC_*` et `PA_*`). Les contrôles de tailles avant l'initialisation sont joués à ce moment (`413` avant `503 not_initialized`).
+- **`--instance <vm>`** : VM existante, arrêtée ou en marche, remise dans son état de départ et jamais supprimée. Les secrets du compte initial et du compte d'administration sont relevés **en mémoire** sur sa console série (`vms/<vm>/serial.log`), qu'`essai-image --garder-vm` et `attaque-api --garder-vm` laissent en place pour cela.
+- **Outil de test** `attaque-api-outil` (`outils/attaque-api`, Go, bibliothèque standard seulement) : requêtes HTTP brutes sur TLS, envoi lent, en-tête PROXY v2 forgé, connexions muettes, rafales concurrentes. N'accepte qu'une adresse `127.0.0.1` (relais du banc). Compilé sur build0, dans un répertoire à soi, hors du dépôt :
+
+  ```sh
+  tar cf - -C outils/attaque-api go.mod main.go | bin/lab ssh build0 'rm -rf att-outil && mkdir att-outil && cd att-outil && tar xf - &&
+    GOTOOLCHAIN=local GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go127 build -trimpath -o attaque-api-outil .'
+  bin/lab ssh build0 'cat att-outil/attaque-api-outil' > ~/attaque-api-outil && chmod 755 ~/attaque-api-outil
+  ```
+
+  Sans `--outil`, les cas qui en ont besoin sont « non disponibles ».
+
+**Familles**, jouées toujours dans cet ordre (routes en tête du script, tableau `ROUTES`) :
+
+| Famille | Cas |
+|---|---|
+| `tls` | TLS 1.3 négocié, TLS 1.2 refusé (curl et openssl), autre racine et autre nom refusés, HTTP en clair, en-tête PROXY v2 forgé par le client (refusé, origine forgée absente des journaux) ; en-têtes de sécurité sur `200`, `401`, `404`, `405`, `413`, `415` ; ni `Server` ni `X-Powered-By` ; `no-store` sur le `201` de session ; CSP de l'interface web, `X-Frame-Options`, `Permissions-Policy`, `ETag` et `304` ; type des erreurs RFC 9457 (`about:blank` pour `not_found` et `method_not_allowed` seulement, type URI propre au code pour les autres, arbitrage de cloisonos#46) |
+| `chemins` | `405` avec `Allow` exact et `method_not_allowed` pour chaque route et 9 méthodes (dont `TRACE`, une méthode inventée, `get` en minuscules) ; anciennes routes `/v0/` en `404` ; chemins inconnus sous `/api` ; traversée (`..`, `%2e`, `%252e`, `%2f`, `\`, `%00`, `//`) : ni fichier système, ni redirection hors de l'origine ; désignation : mots réservés, noms invalides (majuscules, point, tiret ou chiffre initial, 32 et 4 096 caractères, espace, octet nul, UTF-8, injection), identifiants hors bornes ou mal écrits, UUID malformés (35 et 37 caractères, non hexadécimal, tirets déplacés, accolades, URN, forme courte de 31 et 33), UUID inconnus en `404`, paramètres refusés, erreur sans la valeur reçue ; `401` sans session avant tout examen du chemin |
+| `tailles` | session à 4 096 octets puis 4 097 (`413`), par morceaux ; 64 Kio + 1 sans en-tête d'opération groupée sur tout chemin (`413`, arbitrage de cloisonos#46) ; 2 Mio admis avec `X-Force-Create` ou `X-Force-Delete`, 2 Mio + 1 refusé ; plafond absolu sur session, status, chemin inconnu et interface web ; en-têtes et URL démesurés (`431`) ; requêtes brutes : `Content-Length` absent, court, long, négatif, non décimal, en double, hors des entiers, avec `Transfer-Encoding`, codage inconnu, morceau démesuré |
+| `json` | un cas par règle d'ADR-0041 (clé en double, UTF-8 invalide ou sur-long, BOM, substituts, octet nul brut ou échappé, profondeur 17 et 1 500, 65 clés, 1 001 éléments, entier non sûr, exposant, `-0`, `1e400`, `NaN`, `Infinity`, hexadécimal, commentaire, virgule finale, guillemets simples, clé sans guillemets, champ inconnu ou d'une autre casse, types, `null`, `__proto__`, `constructor`, `prototype`, `$gt`, `$where`, clé pointée, SQL, `<script>`, données après la racine, racine non objet, corps vide ou tronqué) ; `Content-Type` (absent, texte, formulaire, multipart, voisins de JSON, `charset` autre qu'UTF-8, paramètre inconnu) |
+| `web` | ouverture par cookie (attributs `__Host-`, `Secure`, `HttpOnly`, `SameSite=Strict`, `Max-Age`, sans `Domain`) ; `X-CSRF-Token` absent, vide, d'une autre session, altéré, d'une autre casse → `403 csrf_failed` ; `X-HTTP-Method-Override` ignoré ; cookie révoqué ou inconnu (`401`, cookie effacé), cookie sans le préfixe `__Host-` ignoré ; `Authorization` prioritaire sur le cookie ; CORS : requête préliminaire, ouverture forgée en `text/plain`, lecture depuis une autre origine |
+| `robustesse` | rafales (session, connexions neuves à chaque requête, sans session, interface web, chemin inconnu) ; connexions muettes TCP et TLS, fermées par l'API ; plafond du relais par origine dépassé, puis API disponible ; envoi lent des en-têtes et du corps ; 50 requêtes en file sur une connexion ; requêtes malformées |
+| `auth` | jetons invalides, malformés, révoqués, expirés, durée annoncée ; réponses indistinctes (même corps, mêmes en-têtes, délai plancher de 1,5 s, écart borné) pour un compte inconnu, une phrase fausse, un TOTP faux, le compte initial (refusé même avec ses identifiants valables), un code de secours rejoué ou réécrit, une injection de fin de ligne dans le journal, un octet nul dans le protocole de `cloison-authd` ; code de secours accepté une fois ; `429` et `Retry-After` au 11e échec d'un compte (l'origine restant sous sa limite), puis de l'origine ; 20 échecs simultanés ; compte légitime bloqué avec l'origine, session ouverte toujours servie ; levée du blocage à l'échéance |
+
+Après chaque famille, `<famille>.disponible` : `status` répond en moins de 5 s, et la session témoin, ouverte au début, reste valable jusqu'à son expiration (cloison-apid garde les sessions en mémoire : un redémarrage les perdrait). À la fin, arrêt ACPI et **examen hors ligne** du disque de l'instance, attaché en lecture seule à la VM d'outillage `att-outil` : autant de démarrages de cloison-apid, cloison-relayd et cloison-authd que du système, aucun panic ni signal, aucune ligne de journal forgée, aucune origine forgée, origine du relais vue par cloison-authd, refus audités avec une cause stable (`session.refused`, `session.limited` par compte et par origine, `session.csrf_refused` : base des bannissements croissants, cloisonos#67).
+
+**Limites de débit** (ADR-0018 : 10 échecs par 5 min, par origine et par compte) : toutes les requêtes du banc arrivent de la même origine (10.0.3.2, passerelle QEMU). Pour qu'aucun cas ne soit masqué par un `429` légitime, aucune famille avant `auth` n'envoie d'identifiants faux à cloison-authd : les corps de `POST session` qu'elles envoient portent un transport invalide, refusé (`400 invalid_field`) avant la vérification et le compteur. `auth` compte ses échecs, attend la fin de la fenêtre de l'origine pour isoler la limite par compte, puis la levée du blocage : elle dure une douzaine de minutes. Pas plus de 4 échecs TOTP sur le compte d'administration (verrouillage du second facteur au 5e).
+
+**Rapport** dans `essais/attaque-<image ou VM>-<horodatage>/` du clone principal (`--rapports`, `ATTAQUE_RAPPORTS`) : `rapport.txt`, une ligne par cas (`réussi`, `échoué`, `non disponible`, détail), puis un tableau par famille ; `journal.txt` ; consoles série expurgées ; `racine.pem`. Code de sortie 1 si un cas échoue.
+- **Échoué** : comportement contraire au référentiel des routes ou à un ADR, plantage, absence de réponse, dégradation. Un défaut réel de l'API fait l'objet d'un ticket dans `cloisonos` (section « Routes de l'API (ADR-0038) »), jamais d'un cas assoupli.
+- **Non disponible** : règle décidée mais pas encore dans l'image (ticket cité : cloisonos#66 pour la validation stricte du JSON, révision de cloisonos#46), cas sans route correspondante dans l'image (champs numériques, objets, opérations groupées), ou outil absent. Dès que l'image porte la règle, le cas passe à « réussi » ou « échoué » sans retouche du script. Un plantage ou une dégradation reste un échec, même pour une règle à venir.
+- **Famille `json`** : `json_cas` juge chaque corps par sa sorte : `regle` (déjà en place), `adr41` (règle d'ADR-0041 à venir : accepté par le décodeur → non disponible), `structure` (aucune route de l'image n'a de champ de ce genre : le refus vient du type ou du champ inconnu, la borne n'est pas vérifiable), `admis` (JSON valide). Une réponse qui renvoie la valeur reçue est un échec.
+
+**Règle de travail** (ADR-0038, révision du 2026-12-27) : **toute PR qui ajoute ou modifie une route ajoute ses cas au jeu**, dans la même PR que le référentiel : sa ligne dans `ROUTES` (405 et `Allow`, 401 sans session), puis ses cas propres dans les familles concernées (tailles de sa sorte, champs de son schéma dans `json`, désignation de ses objets, limites propres). Un cas « non disponible » faute de route devient alors jouable.
+
+- **Secrets** (phrases de passe, graines TOTP, codes de secours, jetons, jetons anti-CSRF) : en mémoire seulement, passés par des tubes (`curl -H @-`, `--data-binary @-`, `-autorisation-stdin` de l'outil), jamais écrits dans le journal ni le rapport. Temporaires en umask 077, effacés par `shred` ; cookies de l'interface web dans des fichiers de ces temporaires, effacés à la fin de la famille. Console série conservée expurgée comme celle de l'essai ; celle de QEMU est effacée par `shred` avec la VM (sauf `--garder-vm`).
+- **Cibles** : VM du banc seulement, par le relais redirigé sur `127.0.0.1` ; l'outil refuse toute autre adresse.
+- VM `att` et `att-outil`, ports à partir de 2342 (`LAB_PORT_MIN`). **Hors CI** : la CI vérifie le script (`shellcheck`) et l'outil (`gofmt`, `go vet`).
+
 ## Contrôles
 
-La CI lance `shellcheck` sur les scripts (`bin/lab`, `bin/build-image`, `bin/essai-image`, `ci/smoke.sh`), contrôle la fonction TOTP de `bin/essai-image` (`--totp-rfc6238`), puis `ci/smoke.sh`, qui exerce le banc de bout en bout :
+La CI lance `shellcheck` sur les scripts (`bin/lab`, `bin/build-image`, `bin/essai-image`, `bin/attaque-api`, `ci/smoke.sh`), `gofmt` et `go vet` sur l'outil `outils/attaque-api`, contrôle la fonction TOTP de `bin/essai-image` (`--totp-rfc6238`), puis `ci/smoke.sh`, qui exerce le banc de bout en bout :
 image FreeBSD officielle (empreinte SHA-512 vérifiée), `lab image`, `create`, `start`, connexion SSH
 (version, nom d'hôte, utilisateur), `stop`, `destroy`. Le test se lance aussi en local depuis la racine.
