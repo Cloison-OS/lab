@@ -348,7 +348,9 @@ console_envoyer() {
   else echo "   console ← $1"; fi
 }
 # releve <ERE à un groupe> : valeurs du groupe 1, une par ligne, dans CONSOLE_TEXTE.
-releve() { printf '%s\n' "$CONSOLE_TEXTE" | LC_ALL=C grep -Eo -- "$1" | LC_ALL=C sed -E "s/$1/\\1/"; }
+# Séparateur de sed : le caractère SOH (0x01), absent des motifs, qui peuvent contenir « / »
+# (adresse https://… de l'écran final du compte d'administration).
+releve() { local d=$'\001'; printf '%s\n' "$CONSOLE_TEXTE" | LC_ALL=C grep -Eo -- "$1" | LC_ALL=C sed -E "s$d$1$d\\1$d"; }
 running() { [ -f "$LAB/vms/$1/qemu.pid" ] && kill -0 "$(cat "$LAB/vms/$1/qemu.pid")" 2>/dev/null; }
 # Période TOTP en cours (pas de 30 s).
 periode() { echo $(( $(date +%s) / 30 )); }
