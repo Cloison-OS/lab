@@ -332,8 +332,9 @@ else
   mapfile -t sc < <(releve "$PC_SECOURS")
   ADMIN=$(releve "$PA_OUVERT" | tail -1)
   for t in "${ph[@]}" "${gr[@]}" "${sc[@]}"; do SECRETS+=("$t" "${t// /}"); done
-  [ "${#ph[@]}" -ge 2 ] && [ "${#gr[@]}" -ge 2 ] && [ -n "$ADMIN" ] ||
+  if [ "${#ph[@]}" -lt 2 ] || [ "${#gr[@]}" -lt 2 ] || [ -z "$ADMIN" ]; then
     die "$VM : parcours du compte initial et du compte d'administration absents de la console série"
+  fi
   PHRASE=${ph[0]// /} GRAINE=${gr[0]} APHRASE=${ph[1]// /} AGRAINE=${gr[1]}
   ASECOURS=("${sc[@]:10:10}")
   HOTE=$(printf '%s' "$CONSOLE_TEXTE" | grep -Eo 'CloisonOS (Flex|Locked) [^ ]+ is ready' | tail -1 || true)
@@ -523,7 +524,7 @@ step "Session témoin du compte d'administration"
 ouvrir_session; c=$SESS_C
 TOK0=$(jeton_de); : > "$TMP/corps"
 T_TOK0=$(date +%s)
-[ "$c" = 201 ] && [ -n "$TOK0" ] || die "session du compte d'administration refusée ($c)"
+if [ "$c" != 201 ] || [ -z "$TOK0" ]; then die "session du compte d'administration refusée ($c)"; fi
 SECRETS+=("$TOK0")
 NOSTORE_SESSION=$(entete cache-control)
 TOK=$TOK0 TOK1="" TOK2=""
@@ -897,9 +898,12 @@ if joue json; then
     printf '{%s,%s,"%s":{"admin":true}}' "$B" "$T" "$p" | json_cas "prototype.$p" regle "clé $p (premier niveau)"
   done
   printf '{%s,%s,"x":{"__proto__":{"admin":true}}}' "$B" "$T" | json_cas prototype.imbrique structure "__proto__ imbriqué"
+  # shellcheck disable=SC2016  # $gt et $where : opérateurs NoSQL littéraux
   printf '{"user":{"$gt":""},"password":"x","code":"0",%s}' "$T" | json_cas nosql.gt regle "opérateur NoSQL \$gt"
+  # shellcheck disable=SC2016
   printf '{"$where":"1","user":"attmq","password":"x","code":"0",%s}' "$T" | json_cas nosql.where-cle regle "clé \$where"
   printf '{"user.name":"x",%s,%s}' "$B" "$T" | json_cas cle-point regle "clé avec un point"
+  # shellcheck disable=SC2016
   printf '{"user":"attmq$where","password":"x","code":"0",%s}' "$T" | json_cas nosql.where-valeur adr41 "\$where dans une valeur"
   printf '{"user":"attmq'"'"' OR 1=1 --","password":"x","code":"0",%s}' "$T" | json_cas sql adr41 "fragment SQL dans le compte"
   printf '{"user":"attmq<script>alert(1)</script>","password":"x","code":"0",%s}' "$T" | json_cas xss adr41 "<script> dans le compte"
@@ -941,21 +945,21 @@ if joue web; then
   JAR1=$TMP/jar1 JAR2=$TMP/jar2
   ouvrir_session cookie -c "$JAR1" -H "Origin: https://$MGMT"; c=$SESS_C
   CSRF1=$(sed -n 's/.*"csrf_token":"\([^"]*\)".*/\1/p' "$TMP/corps"); SECRETS+=("$CSRF1")
-  sc=$(entete set-cookie | tr '[:upper:]' '[:lower:]')
+  ck=$(entete set-cookie | tr '[:upper:]' '[:lower:]')
   if [ "$c" = 201 ] && [ -n "$CSRF1" ] && ! grep -q '"token"' "$TMP/corps"; then ok web.ouverture "201, csrf_token, aucun jeton dans le corps"
   else ko web.ouverture "$c"; fi
   : > "$TMP/corps"
   m=""
   for a in "^__host-cloison-session=" "; path=/" "; httponly" "; secure" "; samesite=strict" "; max-age=[0-9]+"; do
-    contient "$sc" "$a" || m="$m [$a]"
+    contient "$ck" "$a" || m="$m [$a]"
   done
-  contient "$sc" "domain=" && m="$m [Domain présent]"
-  ma=$(printf '%s' "$sc" | sed -n 's/.*max-age=\([0-9]*\).*/\1/p')
+  contient "$ck" "domain=" && m="$m [Domain présent]"
+  ma=$(printf '%s' "$ck" | sed -n 's/.*max-age=\([0-9]*\).*/\1/p')
   [ "${ma:-99999}" -le 3600 ] || m="$m [Max-Age $ma > 3600]"
   si web.cookie.attributs "__Host-, Path=/, HttpOnly, Secure, SameSite=Strict, Max-Age $ma, sans Domain" "$m" [ -z "$m" ]
   ouvrir_session cookie -c "$JAR2" -H "Origin: https://$MGMT"; c=$SESS_C
   CSRF2=$(sed -n 's/.*"csrf_token":"\([^"]*\)".*/\1/p' "$TMP/corps"); SECRETS+=("$CSRF2"); : > "$TMP/corps"
-  [ "$c" = 201 ] && [ -n "$CSRF2" ] || ko web.ouverture.2 "$c"
+  if [ "$c" != 201 ] || [ -z "$CSRF2" ]; then ko web.ouverture.2 "$c"; fi
   c=$(requete GET "$API_PREFIX/whoami" -b "$JAR1")
   if [ "$c" = 200 ] && grep -q '"csrf_token"' "$TMP/corps"; then ok web.whoami "GET par cookie (méthode sûre, sans jeton) : 200, csrf_token rendu"
   else ko web.whoami "$c"; fi
@@ -974,13 +978,13 @@ if joue web; then
   if [ "$c" = 204 ]; then ok web.fermeture "DELETE avec le bon jeton : 204 (X-HTTP-Method-Override ignoré)"
   else ko web.fermeture "DELETE avec le bon jeton : $c"; fi
   c=$(requete GET "$API_PREFIX/whoami" -b "$JAR1")
-  sc=$(entete set-cookie | tr '[:upper:]' '[:lower:]')
-  if [ "$c" = 401 ] && probleme invalid_token && contient "$sc" 'max-age=0'; then ok web.cookie.revoque "cookie d'une session fermée : 401 invalid_token, cookie effacé"
-  else ko web.cookie.revoque "$c $(code_probleme), Set-Cookie « $sc »"; fi
+  ck=$(entete set-cookie | tr '[:upper:]' '[:lower:]')
+  if [ "$c" = 401 ] && probleme invalid_token && contient "$ck" 'max-age=0'; then ok web.cookie.revoque "cookie d'une session fermée : 401 invalid_token, cookie effacé"
+  else ko web.cookie.revoque "$c $(code_probleme), Set-Cookie « $ck »"; fi
   c=$(requete GET "$API_PREFIX/whoami" -b "__Host-cloison-session=att$(od -An -N24 -tx1 /dev/urandom | tr -d ' \n')")
-  sc=$(entete set-cookie | tr '[:upper:]' '[:lower:]')
-  if [ "$c" = 401 ] && probleme invalid_token && contient "$sc" 'max-age=0'; then ok web.cookie.inconnu "cookie inconnu : 401 invalid_token, cookie effacé"
-  else ko web.cookie.inconnu "$c, Set-Cookie « $sc »"; fi
+  ck=$(entete set-cookie | tr '[:upper:]' '[:lower:]')
+  if [ "$c" = 401 ] && probleme invalid_token && contient "$ck" 'max-age=0'; then ok web.cookie.inconnu "cookie inconnu : 401 invalid_token, cookie effacé"
+  else ko web.cookie.inconnu "$c, Set-Cookie « $ck »"; fi
   v2=$(awk '$6 == "__Host-cloison-session" { print $7 }' "$JAR2")
   c=$(printf 'Cookie: cloison-session=%s\n' "$v2" | requete GET "$API_PREFIX/whoami" -H @-)
   attendu web.cookie.nom "$c" 401 unauthenticated
