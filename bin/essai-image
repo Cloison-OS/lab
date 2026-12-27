@@ -682,14 +682,20 @@ if [ "$API_VUE" = 1 ]; then
     read -r id m chemin <<< "$ch"
     c=$(head -c $((LIMITE_OBJET + 1)) /dev/zero | tr '\0' ' ' |
       requete "$MGMT" "$m" "$chemin" -H 'Content-Type: application/json' --data-binary @-)
-    if [ "$id" = session ]; then lim=4096; else lim=$LIMITE_OBJET; fi
-    if [ "$c" = 413 ] && probleme payload_too_large && grep -q "\"max_bytes\":$lim" "$TMP/corps"; then
-      ok "api.limite.$id" "64 Kio + 1 sans en-tête de groupe : 413 payload_too_large, max_bytes $lim"
+    # Refusé par le contrôle de sécurité, avant la route : la limite rendue est 64 Kio partout.
+    if [ "$c" = 413 ] && probleme payload_too_large && grep -q "\"max_bytes\":$LIMITE_OBJET" "$TMP/corps"; then
+      ok "api.limite.$id" "64 Kio + 1 sans en-tête de groupe : 413 payload_too_large, max_bytes $LIMITE_OBJET"
     else ko "api.limite.$id" "$c, $(head -c 200 "$TMP/corps")"; fi
     c=$(head -c $((PLAFOND + 1)) /dev/zero | tr '\0' ' ' |
       requete "$MGMT" "$m" "$chemin" -H 'Content-Type: application/json' -H 'X-Force-Create: true' --data-binary @-)
     erreur "api.plafond.$id" "$c" 413 payload_too_large
   done
+  # Session : 4 Kio, même avec un en-tête de groupe (la limite de la route s'applique).
+  c=$(head -c 4097 /dev/zero | tr '\0' ' ' | requete "$MGMT" POST "$API_PREFIX/session" \
+    -H 'Content-Type: application/json' -H 'X-Force-Create: true' --data-binary @-)
+  if [ "$c" = 413 ] && probleme payload_too_large && grep -q '"max_bytes":4096' "$TMP/corps"; then
+    ok api.limite.session4k "4 Kio + 1 sur la session, avec en-tête de groupe : 413, max_bytes 4096"
+  else ko api.limite.session4k "$c, $(head -c 200 "$TMP/corps")"; fi
   nd api.groupe "aucune route d'opération groupée dans l'image : corps de plus de 64 Kio avec en-tête non vérifiable"
   c=$(requete "$MGMT" POST "$API_PREFIX/session" -H 'Content-Type: text/plain' --data '{}')
   erreur api.type "$c" 415 unsupported_media_type
