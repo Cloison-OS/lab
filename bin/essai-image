@@ -576,7 +576,7 @@ compte_initial() {
 # Compte d'administration (cloisonos#23), depuis le menu du compte initial.
 ADMIN="" APHRASE="" APHRASE_G="" AGRAINE="" APERIODE=0 AADRESSE=""
 compte_admin() {
-  local t s
+  local t s codes
   [ -n "$GRAINE" ] || { nd admin.compte "compte initial non créé"; return; }
   apres_periode "$PERIODE"
   connexion "$(totp "$GRAINE")" || { ko admin.compte "connexion du compte initial refusée"; return; }
@@ -612,11 +612,11 @@ compte_admin() {
   APERIODE=$(periode)
   console_envoyer "$(totp "$AGRAINE")" secret
   console_attendre "$PC_FIN_SECOURS" "$PC_DELAI" || { ko admin.totp "premier code refusé ou codes de secours absents"; return; }
-  mapfile -t t < <(releve "$PC_SECOURS")
-  SECRETS+=("${t[@]}")
-  for s in "${t[@]}"; do SECRETS+=("${s// /}"); done
-  si admin.totp "premier code accepté, ${#t[@]} codes de secours" "${#t[@]} codes de secours" [ "${#t[@]}" = "$PC_NB_SECOURS" ]
-  t=()
+  mapfile -t codes < <(releve "$PC_SECOURS")
+  SECRETS+=("${codes[@]}")
+  for s in "${codes[@]}"; do SECRETS+=("${s// /}"); done
+  si admin.totp "premier code accepté, ${#codes[@]} codes de secours" "${#codes[@]} codes de secours" [ "${#codes[@]}" = "$PC_NB_SECOURS" ]
+  codes=()
   console_envoyer ""
   console_attendre "$PA_RETOUR" "$PC_DELAI" || { ko admin.compte "écran final absent"; return; }
   AADRESSE=$(releve "$PA_ADRESSE" | head -1)
