@@ -237,7 +237,7 @@ fin() {
     [ -d "$LAB/vms/$OUTIL" ] && lab destroy "$OUTIL" >/dev/null 2>&1
     find "$TMP" -type f -exec shred -u {} + 2>/dev/null; rm -rf "$TMP"
   fi
-  [ "$rc" = 0 ] || echo "== Attaque interrompue (code $rc) après $(( $(date +%s) - T0 )) s ; rapport : $OUT"
+  [ "$rc" = 0 ] || [ "${FINI:-0}" = 1 ] || echo "== Attaque interrompue (code $rc) après $(( $(date +%s) - T0 )) s ; rapport : $OUT"
   exit "$rc"
 }
 trap fin EXIT
@@ -1041,6 +1041,12 @@ if joue robustesse; then
     muettes robustesse.muettes.tls 9000 -n 16 -duree 20s -tls
     # Au-delà du plafond par origine du relais : refus jugé hors ligne (relay.rejected).
     muettes robustesse.relais.plafond 20000 -n $((RELAIS_PAR_ORIGINE + 16)) -duree 30s
+    # Poignées de main TLS menées à terme puis tenues : chacune prouve que le relais a accepté et
+    # joint l'API. Au-delà du plafond par origine, les suivantes doivent échouer.
+    "$OUTILBIN" muettes -adresse "127.0.0.1:$HP" -nom "$MGMT" -racine "$RACINE" -tls -n $((RELAIS_PAR_ORIGINE + 16)) -duree 20s > "$TMP/muettes" 2>&1 || true
+    o=$(grep -o 'ouvertes=[0-9]*' "$TMP/muettes" | cut -d= -f2 || true)
+    if [ -n "$o" ] && [ "$o" -le "$RELAIS_PAR_ORIGINE" ]; then ok robustesse.relais.plafond.tls "$((RELAIS_PAR_ORIGINE + 16)) poignées de main simultanées : $o abouties (plafond $RELAIS_PAR_ORIGINE par origine) ; $(sed 's/^resultat //' "$TMP/muettes")"
+    else ko robustesse.relais.plafond.tls "$((RELAIS_PAR_ORIGINE + 16)) poignées de main simultanées d'une même origine : ${o:-?} abouties, plafond du relais $RELAIS_PAR_ORIGINE ; $(sed 's/^resultat //' "$TMP/muettes")"; fi
     c=$(avec "$TOK" GET "$API_PREFIX/status")
     si robustesse.apres-muettes "status 200 juste après $((RELAIS_PAR_ORIGINE + 16)) connexions muettes" "$c" [ "$c" = 200 ]
     # Envoi lent : en-têtes (slowloris), puis corps.
@@ -1353,4 +1359,5 @@ declare -A F_OK=() F_KO=() F_ND=()
 step "Rapport"
 cat "$OUT/rapport.txt"
 echo "rapport : $OUT"
+FINI=1
 [ "$NB_KO" = 0 ]
