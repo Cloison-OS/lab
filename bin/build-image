@@ -133,8 +133,9 @@ step "VM neuve $VM depuis l'image FreeBSD $REL officielle"
 "$LABCMD" create "$VM" 20G
 # Disque de l'image : neuf, vide, de la même taille ; finalize y recopie la racine généralisée.
 IMAGE_DISK=$LAB/vms/$VM/image.qcow2
-qemu-img create -q -f qcow2 "$IMAGE_DISK" "$(qemu-img info --output=json "$LAB/vms/$VM/disk.qcow2" |
-  sed -n 's/^ *"virtual-size": \([0-9]*\),\{0,1\}$/\1/p' | head -n 1)"
+vsize() { qemu-img info "$1" | sed -n 's/^virtual size: .*(\([0-9]*\) bytes)$/\1/p' | head -n 1; }
+qemu-img create -q -f qcow2 "$IMAGE_DISK" "$(vsize "$LAB/vms/$VM/disk.qcow2")"
+[ "$(vsize "$IMAGE_DISK")" = "$(vsize "$LAB/vms/$VM/disk.qcow2")" ] || die "disque de l'image : taille différente de celle de $VM"
 echo "$IMAGE_SERIAL $IMAGE_DISK" > "$LAB/vms/$VM/disks.extra"
 "$LABCMD" start "$VM"
 # nuageinit a fini : doas installé, console série inscrite dans loader.conf (runcmd du seed),

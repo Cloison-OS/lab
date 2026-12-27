@@ -103,7 +103,7 @@ cmd_start() {
     while read -r serial file mode; do
       case "$serial" in ''|'#'*) continue ;; esac
       [[ "$serial" =~ ^[A-Za-z0-9-]+$ ]] || die "disks.extra : numéro de série invalide : $serial"
-      [ -f "$file" ] && [[ "$file" != *"'"* ]] || die "disks.extra : disque absent ou nom invalide : $file"
+      if [ ! -f "$file" ] || [[ "$file" == *"'"* ]]; then die "disks.extra : disque absent ou nom invalide : $file"; fi
       case "${mode:-}" in ro) mode=",readonly=on" ;; '') mode=",discard=unmap" ;; *) die "disks.extra : mode inconnu : $mode" ;; esac
       x="$x -drive if=none,id=x$serial,format=qcow2,file='$file'$mode -device virtio-blk-pci,drive=x$serial,serial=$serial,addr=$(printf '0x%x' "$slot")"
       slot=$((slot + 1))
