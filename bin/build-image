@@ -6,8 +6,12 @@
 #   1. VM neuve img0, créée depuis l'image FreeBSD officielle (bin/lab create, seed NoCloud) ;
 #   2. helpers.yml sur le builder build0 (démarré au besoin, puis remis dans son état) ;
 #   3. flex.yml sur img0, inventaire de construction (build : inventories/image) :
-#      finalize retire SSH en dernier, contrôles bloquants compris ;
-#   4. arrêt de img0 par ACPI (bin/lab stop), sans SSH ;
+#      finalize retire SSH, puis généralise l'image (build#25) : état propre à img0 effacé ou
+#      régénéré au premier démarrage de l'instance, compte de la construction retiré en toute
+#      fin, blocs libres rendus au disque (zpool trim, discard=unmap de bin/lab), contrôles
+#      bloquants compris ;
+#   4. arrêt de img0 par ACPI (bin/lab stop), sans SSH ni compte : l'écriture de la graine
+#      d'entropie et l'enregistrement d'arrêt sont coupés pour ce dernier arrêt ;
 #   5. export (build : scripts/export-image.sh) : qcow2 compressé aplati, vhdx en option,
 #      manifeste, SHA256SUMS. La signature est faite ensuite, hors ligne, par le porteur
 #      (build : scripts/sign-image.sh). Rien n'est publié.
@@ -41,7 +45,7 @@ while [ $# -gt 0 ]; do
     --vhdx) VHDX=1; shift ;;
     --keep-vm) KEEP=1; shift ;;
     --allow-dirty) DIRTY=1; shift ;;
-    *) sed -n '16,23p' "$0"; exit 2 ;;
+    *) sed -n '20,27p' "$0"; exit 2 ;;
   esac
 done
 echo "$VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$' || die "version invalide : $VERSION"

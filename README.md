@@ -27,14 +27,25 @@ bin/build-image [--version 0.0.1-rc.1] [--vhdx]
 
 1. VM neuve `img0` depuis l'image FreeBSD officielle (`lab create`, seed NoCloud), attente de la fin de nuageinit ;
 2. `helpers.yml` sur `build0` (démarré au besoin, puis arrêté s'il l'était) ;
-3. `flex.yml` sur `img0`, inventaire `inventories/image` du dépôt `build` : `finalize` retire SSH en dernier, avec ses contrôles bloquants ;
-4. arrêt ACPI (`lab stop`), sans SSH ; un arrêt forcé fait échouer la construction ;
+3. `flex.yml` sur `img0`, inventaire `inventories/image` du dépôt `build` : `finalize` retire SSH, puis **généralise** l'image (build#25, voir ci-dessous), avec ses contrôles bloquants ;
+4. arrêt ACPI (`lab stop`), sans SSH ni compte ; un arrêt forcé fait échouer la construction ;
 5. export (`scripts/export-image.sh` du dépôt `build`) : qcow2 compressé et aplati, vhdx en option, manifeste de provenance, `SHA256SUMS`.
 
 Résultat dans `exports/CloisonOS-Flex-<version>/`, avec le journal de construction (`-build.log`) et la console de `img0` (`-serial.log`). `img0` est ensuite supprimée (`--keep-vm` pour la garder) ; en cas d'échec, elle reste en place pour le diagnostic. Version par défaut : `0.0.0-banc.<AAAAMMJJhhmm>`.
 
 - Les dépôts `lab`, `build`, `cloisonos` et `helpers` doivent être sans modification locale (`--allow-dirty` pour passer outre, marqué dans le manifeste). Chemins : `CLOISON_BUILD` (défaut `~/cloisonos/github/build`), `CLOISON_CLOISONOS`, `CLOISON_HELPERS`.
 - `flex0` n'est pas touchée : le banc de développement garde son inventaire et sshd.
+
+### Généralisation (build#25)
+
+Rien de propre à `img0` ne part dans l'image : le détail est dans le README Ansible du dépôt `build` (« Généralisation de l'image exportée »).
+
+- **Effacé** : hostid et machine-id, graines d'entropie, baux DHCP, journaux, historiques, temporaires, enrôlements TOTP, nom `img0`, et en toute fin le compte `cloison` de la construction (règle doas, groupe, répertoire).
+- **Régénéré au premier démarrage de l'instance** (sentinelle `/firstboot`) : hostid et hostuuid (UUID SMBIOS de l'hyperviseur s'il est valable, sinon tirage aléatoire), GUID du pool `zroot` (`zpoolreguid`), graine d'entropie, certificat et autorité de l'API, nom d'hôte et réseau (cloison-init, depuis le datasource).
+- **Dernier arrêt** : l'écriture de la graine d'entropie et l'enregistrement d'arrêt de `utx` sont coupés pour cet arrêt seulement, puis rétablis au premier démarrage (`cloison_firstboot`). syslogd et cron sont arrêtés avant.
+- **Blocs libres** : avant l'arrêt, swap et espace libre du pool mis à zéro (`dd`, `zpool initialize` à la valeur 0), puis rendus au disque (`trim`, `zpool trim -w`). Le TRIM seul laissait des restes : QEMU ne libère que des clusters qcow2 entiers. `bin/lab` passe `discard=unmap` au disque virtio : les blocs libérés quittent le qcow2 et l'export ne les emporte pas.
+- **Entropie sur le banc** : `bin/lab` fournit virtio-rng (`/dev/urandom` de l'hôte) et `-cpu host` (RDRAND/RDSEED), OVMF la graine UEFI. Ailleurs, la qualité de l'amorçage du premier démarrage dépend de ce que l'hyperviseur expose.
+- Essayer une instance : copier le qcow2 exporté sur le disque d'une VM jetable (`lab create`, puis remplacer `vms/<vm>/disk.qcow2`). Sans SSH ni compte dans l'image, elle se pilote par la console série, et par `runcmd` du seed (Flex : sortie dans `/var/log/cloison-init-output.log`).
 - **Rien n'est signé ni publié par le banc.** La signature est faite hors ligne par le porteur, avec sa clé : `sh scripts/sign-image.sh exports/CloisonOS-Flex-<version> <certificat.crt> <clé.key>` depuis le dépôt `build` (voir son README).
 
 ## Contrôles
