@@ -33,7 +33,7 @@ set -euo pipefail
 
 LAB=$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)
 LABCMD=$LAB/bin/lab
-BUILD=$(readlink -f "${CLOISON_BUILD:-$HOME/cloisonos/github/build}")
+BUILD=$(readlink -m "${CLOISON_BUILD:-$HOME/cloisonos/github/build}")
 VM=essai
 OUTIL=essai-outil
 export LAB_PORT_MIN=${LAB_PORT_MIN:-2322}
