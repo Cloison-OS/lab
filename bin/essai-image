@@ -8,25 +8,32 @@
 #      épinglé dans le README du dépôt build) ; l'export n'est jamais modifié, son empreinte est
 #      vérifiée avant et après ;
 #   2. VM neuve « essai » sur une copie du qcow2, seed NoCloud propre à l'essai (instance-id et
-#      nom d'hôte tirés au hasard) : premier démarrage par cloison-init, invite de la console,
-#      nom d'hôte appliqué ;
-#   3. compte initial à la console : parcours de cloisonos#17, branché dès que son invite est
-#      reconnue (variables PC_* ci-dessous) ; sinon étape « non disponible » ;
-#   4. aucun SSH : rien ne répond sur le port 22 redirigé (témoin : la VM d'outillage, qui a sshd) ;
-#   5. API à travers le relais : chaîne présentée, racine auto-signée retenue, puis curl vérifié
-#      par cette seule racine (--cacert) et sur le nom ; réponses sans session, en-têtes ;
-#   6. arrêt ACPI, puis examen hors ligne : la copie et l'export sont attachés en lecture seule à
+#      nom d'hôte tirés au hasard) : premier démarrage par cloison-init, écran final, invite du
+#      parcours du compte initial (appliance non initialisée) ;
+#   3. aucun SSH : rien ne répond sur le port 22 redirigé (témoin : la VM d'outillage, qui a sshd) ;
+#   4. API à travers le relais, avant le parcours : chaîne présentée, racine auto-signée retenue,
+#      puis curl vérifié par cette seule racine (--cacert) et sur le nom ; API fermée
+#      (503 not_initialized), interface web servie si l'image l'installe (A37) ;
+#   5. compte initial à la console (cloisonos#17, B29) : parcours piloté par ses invites
+#      (variables PC_* ci-dessous), phrase de passe, graine TOTP et codes de secours relevés en
+#      mémoire seulement ; connexion console (phrase, puis TOTP d'une période suivante), menu
+#      État ; code de secours accepté une fois, refusé au second usage ;
+#   6. API ouverte : réponses sans session, en-têtes, refus du compte initial ;
+#   7. arrêt ACPI, puis examen hors ligne : la copie et l'export sont attachés en lecture seule à
 #      une VM d'outillage FreeBSD (« essai-outil », image officielle), pools importés en lecture
 #      seule. La racine épinglée est confrontée à celle du disque et au journal de cloison-apid ;
 #      aucun interpréteur (liste du contrôle bloquant de finalize, dépôt build), aucun SSH,
-#      généralisation (hostid, GUID du pool, compte de construction), journal de cloison-init.
+#      généralisation (hostid, GUID du pool, compte de construction), journal de cloison-init,
+#      compte initial hors de wheel et de cloison-admin.
 # Rapport dans essais/<image>-<horodatage>/ (non versionné) : rapport.txt, journal de l'essai,
-# consoles série, chaîne présentée. Code de sortie 1 si un contrôle échoue ; une étape « non
-# disponible » n'est pas comptée comme réussie.
+# consoles série (secrets du compte initial retirés), chaîne présentée. Code de sortie 1 si un
+# contrôle échoue ; une étape « non disponible » n'est pas comptée comme réussie.
 #
-# Usage : bin/essai-image [--exiger-signature] [--garder-vm] <répertoire d'export | qcow2>
+# Usage : bin/essai-image [--exiger-signature] [--garder-vm] [--rapports <rép.>] <export | qcow2>
 #   --exiger-signature  échoue si SHA256SUMS.p7s est absent (sinon : signalé, non bloquant)
-#   --garder-vm         garde les VM essai et essai-outil (arrêtée et en marche) ; sinon supprimées
+#   --garder-vm         garde les VM essai et essai-outil (arrêtée et en marche) ; sinon supprimées.
+#                       La console série de la VM essai garde alors les secrets du parcours.
+#   --rapports <rép.>   répertoire des rapports (défaut : essais/ du banc, ESSAI_RAPPORTS)
 # Dépôt build (liste des interpréteurs, certificat épinglé) : CLOISON_BUILD, défaut
 # ~/cloisonos/github/build. Ports du banc à partir de LAB_PORT_MIN (défaut 2322 ici).
 set -euo pipefail
@@ -41,46 +48,62 @@ export LAB_PORT_MIN=${LAB_PORT_MIN:-2322}
 # Préfixe des routes de l'API, en un seul endroit : /v0 aujourd'hui, /api/v0 avec cloisonos#46.
 API_PREFIX=/v0
 
-# Parcours de premier démarrage sur la console (cloisonos#17), en attente de sa livraison.
-# Expressions régulières étendues, appliquées à la console débarrassée de ses séquences
-# d'échappement ; toutes à caler sur le texte livré, ici seulement. Tant que PC_DETECTION est
-# vide, ou que son invite n'apparaît pas avant l'invite de connexion, l'étape est « non
-# disponible ». Le groupe 1 de PC_PHRASE, PC_GRAINE et PC_SECOURS capture la valeur affichée.
-PC_DETECTION=''         # invite qui ouvre le parcours (ex. 'Création du compte initial')
-PC_INVITE_COMPTE=''     # demande du nom du compte, vide si le nom est imposé
-PC_COMPTE=essai         # réponse à PC_INVITE_COMPTE
-PC_PHRASE=''            # phrase de passe affichée une fois (6 groupes de 5 lettres)
-PC_GRAINE=''            # graine TOTP affichée en base32
-PC_INVITE_CODE=''       # demande du premier code TOTP (vérification de l'enrôlement)
-PC_SECOURS=''           # un code de secours affiché (répété : tous sont capturés)
-PC_FIN=''               # fin du parcours, API ouverte
-PC_DELAI=120            # délai de chaque attente, en secondes
-# Alphabet et forme de la phrase de passe (B29) : contrôlés sur la valeur capturée.
-PC_FORME_PHRASE='^[bcdefghjknprstuvx]{5}( [bcdefghjknprstuvx]{5}){5}$'
-# Invites de la connexion console (rôle totp), pour le contrôle du compte créé.
-PC_INVITE_LOGIN='login: '
+# Parcours du premier démarrage sur la console (cloisonos#17, B29), tel que livré : tableau
+# « Pilotage par un automate » du README du dépôt cloisonos (cloison-console, cloison-totp du
+# dépôt helpers). Expressions régulières étendues, appliquées à la console débarrassée de ses
+# séquences d'échappement (effacements d'écran, couleurs du QR code), sans caractère accentué
+# (la console est lue octet par octet). Chaque valeur relevée l'est une fois la ligne suivante
+# affichée : jamais une ligne à moitié écrite.
+PC_COMPTE=cloisonos                     # nom imposé du compte initial
+PC_DETECTION='pour commencer\. '        # accueil, appliance non initialisée → Entrée
+PC_CONFIRMER='Saisissez-la pour confirmer'   # → la phrase, sans espaces (sans écho)
+# Phrase affichée une fois, groupée (6 × 5) ; relevée à l'invite de confirmation.
+PC_PHRASE='Phrase de passe : ([a-z]+( [a-z]+)*)'
+PC_INVITE_QR='pour afficher le QR code\. '   # → Entrée
+PC_QR='\(base32 ensuite\)'               # invite sous le QR code → Entrée (r : autre rendu)
+PC_INVITE_CODE='Premier code pour activer : '  # → premier code TOTP
+PC_GRAINE='Secret +: ([A-Z2-7]+)'       # graine base32, relevée à l'invite du premier code
+PC_ALGO='Algorithme +: SHA256, 6 chiffres, 30 s'
+# Codes de secours (10), relevés à l'invite qui suit leur affichage.
+PC_SECOURS='^ *[0-9]+\.  ([a-z]{4} [a-z]{4} [a-z]{4} [a-z]{4})$'
+PC_NB_SECOURS=10
+PC_FIN_SECOURS='une fois les codes conserv'   # → Entrée
+PC_OUVERTE='appliance initialis.+, API ouverte\.'
+PC_RETOUR='invite de connexion\. '         # → Entrée, puis invite de connexion
+PC_DELAI=120                            # délai de chaque attente, en secondes
+# Forme de la phrase (B29) et des codes de secours : alphabet de 17 lettres.
+B29='bcdefghjknprstuvx'
+PC_FORME_PHRASE="^[$B29]{5}( [$B29]{5}){5}\$"
+PC_FORME_SECOURS="^[$B29]{4}( [$B29]{4}){3}\$"
+# Connexion console (login(1), PAM : pam_unix puis pam_cloison_totp), menu du compte initial.
+# Invites ancrées en début de ligne : syslogd écrit les alertes sur la console, parfois à la
+# suite de l'invite (console.session.opened après « Choix : »).
+PC_INVITE_LOGIN='^login: '
 PC_INVITE_MDP='Password:'
-PC_INVITE_TOTP='(Code|code)'
-# shellcheck disable=SC2016  # $ littéraux : invite du shell
-PC_SHELL='[$#] $'
+PC_INVITE_TOTP='or recovery code: '
+PC_SECOURS_ACCEPTE='Recovery code accepted'
+PC_REFUS='Login incorrect'
+PC_MENU='^Choix : '
 
 die() { echo "essai-image : ÉCHEC : $*" >&2; exit 1; }
 
-EXIGER_SIG=0 GARDER=0 SRC=""
+EXIGER_SIG=0 GARDER=0 SRC="" RAPPORTS=${ESSAI_RAPPORTS:-}
 while [ $# -gt 0 ]; do
   case "$1" in
     --exiger-signature) EXIGER_SIG=1; shift ;;
     --garder-vm) GARDER=1; shift ;;
+    --rapports) [ $# -ge 2 ] || { sed -n '32,38p' "$0"; exit 2; }; RAPPORTS=$2; shift 2 ;;
     --totp-rfc6238) SRC=--totp; shift ;;   # auto-contrôle de la fonction totp (CI)
-    -*) sed -n '27,31p' "$0"; exit 2 ;;
-    *) [ -z "$SRC" ] || { sed -n '27,31p' "$0"; exit 2; }; SRC=$1; shift ;;
+    -*) sed -n '32,38p' "$0"; exit 2 ;;
+    *) [ -z "$SRC" ] || { sed -n '32,38p' "$0"; exit 2; }; SRC=$1; shift ;;
   esac
 done
-[ -n "$SRC" ] || { sed -n '27,31p' "$0"; exit 2; }
+[ -n "$SRC" ] || { sed -n '32,38p' "$0"; exit 2; }
 
-# TOTP (RFC 6238, HMAC-SHA1, 6 chiffres, pas de 30 s) depuis une graine base32, pour le
-# parcours de cloisonos#17. La graine est celle d'une instance jetable ; elle passe en argument
-# d'openssl, le temps du calcul.
+# TOTP (RFC 6238, 6 chiffres, pas de 30 s) depuis une graine base32 : totp <graine> [heure]
+# [sha1|sha256|sha512], SHA-256 par défaut (cloison-totp, graine HMAC-SHA-256). La graine est
+# celle d'une instance jetable, gardée en mémoire ; elle passe en argument d'openssl le temps du
+# calcul (quelques millisecondes), jamais par un fichier.
 totp() {
   local key t c h o
   key=$(printf '%s' "$1" | tr -d ' =' | tr '[:lower:]' '[:upper:]')
@@ -90,17 +113,24 @@ totp() {
   t=${2:-$(date +%s)}
   c=$(printf '%016x' $(( t / 30 )))
   h=$(printf '%s' "$c" | sed 's/../\\x&/g' | xargs -0 printf '%b' |
-    openssl dgst -sha1 -mac HMAC -macopt "hexkey:$key" -binary | od -An -v -tx1 | tr -d ' \n')
-  o=$(( 16#${h:39:1} * 2 ))
+    openssl dgst "-${3:-sha256}" -mac HMAC -macopt "hexkey:$key" -binary | od -An -v -tx1 | tr -d ' \n')
+  # Troncature dynamique : décalage donné par le dernier quartet du condensat.
+  o=$(( 16#${h: -1} * 2 ))
   printf '%06d\n' $(( (16#${h:o:8} & 0x7fffffff) % 1000000 ))
 }
 if [ "$SRC" = --totp ]; then
-  # Vecteurs de l'annexe B de la RFC 6238 (SHA-1), sur 6 chiffres.
-  s=$(printf '12345678901234567890' | base32)
-  for v in 59:287082 1111111109:081804 1111111111:050471 1234567890:005924 2000000000:279037; do
-    [ "$(totp "$s" "${v%%:*}")" = "${v#*:}" ] || die "totp : vecteur ${v%%:*}"
+  # Vecteurs de l'annexe B de la RFC 6238 (SHA-1 et SHA-256, graines de 20 et 32 octets), sur
+  # 6 chiffres : les 6 derniers des 8 publiés.
+  s1=$(printf '12345678901234567890' | base32 -w0)
+  s256=$(printf '12345678901234567890123456789012' | base32 -w0)
+  for v in sha1:59:287082 sha1:1111111109:081804 sha1:1111111111:050471 sha1:1234567890:005924 \
+      sha1:2000000000:279037 sha256:59:119246 sha256:1111111109:084774 sha256:1111111111:062674 \
+      sha256:1234567890:819424 sha256:2000000000:698825 sha256:20000000000:737706; do
+    IFS=: read -r a t c <<< "$v"
+    if [ "$a" = sha1 ]; then g=$s1; else g=$s256; fi
+    [ "$(totp "$g" "$t" "$a")" = "$c" ] || die "totp : vecteur $a $t"
   done
-  echo "totp : vecteurs RFC 6238 conformes"; exit 0
+  echo "totp : vecteurs RFC 6238 conformes (SHA-1, SHA-256)"; exit 0
 fi
 
 for t in qemu-img socat curl openssl xorriso sha256sum ssh ssh-keygen base32 timeout; do
@@ -125,7 +155,8 @@ DEF=$BUILD/ansible/roles/finalize/defaults/main.yml
 [ -f "$DEF" ] || die "dépôt build absent : $DEF"
 
 umask 077
-OUT=$LAB/essais/$NAME-$(date -u +%Y%m%d%H%M%S)
+RAPPORTS=$(readlink -m "${RAPPORTS:-$LAB/essais}")
+OUT=$RAPPORTS/$NAME-$(date -u +%Y%m%d%H%M%S)
 mkdir -p "$OUT"
 exec > >(exec tee -a "$OUT/journal.txt") 2>&1
 TMP=$(mktemp -d)
@@ -149,18 +180,43 @@ export LAB_SSH_KEY=$TMP/cle
 lab() { "$LABCMD" "$@"; }
 outil() { timeout 300 "$LABCMD" ssh "$OUTIL" "$@" 2>/dev/null; }
 
+# Secrets du compte initial (phrase de passe, graine TOTP, codes de secours), relevés sur la
+# console : en mémoire seulement, dans ce tableau, jamais écrits ni affichés.
+SECRETS=()
+# console_conservee <journal série> <destination> : copie du journal sans les secrets. Toute
+# ligne qui en contient un, et les lignes du QR code (il encode la graine), sont remplacées par
+# une note. Fichier intermédiaire en umask 077, effacé par shred.
+console_conservee() {
+  [ -f "$1" ] || return 0
+  local brut=$TMP/console-brute
+  cp "$1" "$brut"
+  ESSAI_SECRETS=$(printf '%s\n' "${SECRETS[@]}") LC_ALL=C awk '
+    BEGIN { n = split(ENVIRON["ESSAI_SECRETS"], s, "\n") }
+    function note(t) { print "[essai-image : " t " retiré(s) de la console conservée]\r" }
+    qr { if (index($0, "(base32 ensuite)")) { qr = 0; note("QR code de la graine TOTP") } next }
+    index($0, "pour afficher le QR code.") { print; qr = 1; next }
+    { for (i = 1; i <= n; i++) if (s[i] != "" && index($0, s[i])) { note("secret du compte initial"); next } }
+    { print }' "$brut" > "$2"
+  shred -u "$brut"
+}
+
 # shellcheck disable=SC2317,SC2329  # appelée par trap EXIT
 fin() {
   local rc=$? v
   set +e
   for v in "$VM" "$OUTIL"; do
-    [ -f "$LAB/vms/$v/serial.log" ] && cp "$LAB/vms/$v/serial.log" "$OUT/$v-serial.log"
+    console_conservee "$LAB/vms/$v/serial.log" "$OUT/$v-serial.log"
   done
-  masquer "$OUT/$VM-serial.log"
+  SECRETS=()
   if [ "$GARDER" = 1 ]; then
     echo "VM conservées : $VM, $OUTIL ($LABCMD list) ; clé SSH de $OUTIL : $LAB_SSH_KEY"
+    echo "ATTENTION : $LAB/vms/$VM/serial.log garde les secrets du compte initial (à effacer : shred)"
   else
-    for v in "$VM" "$OUTIL"; do lab destroy "$v" >/dev/null 2>&1; done
+    # La console série de QEMU garde ce qui s'est affiché, secrets compris.
+    for v in "$VM" "$OUTIL"; do
+      [ -f "$LAB/vms/$v/serial.log" ] && shred -u "$LAB/vms/$v/serial.log"
+      lab destroy "$v" >/dev/null 2>&1
+    done
     find "$TMP" -type f -exec shred -u {} + 2>/dev/null; rm -rf "$TMP"
   fi
   [ "$rc" = 0 ] || echo "== Essai interrompu (code $rc) après $(( $(date +%s) - T0 )) s ; rapport : $OUT"
@@ -168,17 +224,6 @@ fin() {
 }
 trap fin EXIT
 trap 'exit 130' INT TERM   # interruption : fin() nettoie quand même
-
-# Secrets affichés par le parcours de cloisonos#17 : retirés de la console conservée.
-SECRETS=()
-masquer() {
-  local s
-  [ -f "$1" ] || return 0
-  for s in "${SECRETS[@]}"; do
-    [ -n "$s" ] || continue
-    LC_ALL=C sed -i "s/$(printf '%s' "$s" | sed 's/[^a-zA-Z0-9 ]/\\&/g')/[masqué]/g" "$1"
-  done
-}
 
 step "Essai de $NAME"
 echo "export : $EXP"
@@ -259,24 +304,38 @@ console_attendre() {
   local i=0
   while [ "$i" -lt "$2" ]; do
     CONSOLE_TEXTE=$(console_texte)
-    printf '%s' "$CONSOLE_TEXTE" | grep -Eq -- "$1" && return 0
+    printf '%s' "$CONSOLE_TEXTE" | LC_ALL=C grep -Eq -- "$1" && return 0
     running "$VM" || return 1
     sleep 1; i=$((i + 1))
   done
   return 1
 }
-# console_envoyer <texte> [secret] : la sortie lue jusque-là n'est plus examinée.
+# console_envoyer <texte> [secret] : texte puis Entrée ; la sortie lue jusque-là n'est plus
+# examinée. Un secret passe par un tube vers le socket, jamais par un fichier ni le journal.
+# Un caractère toutes les 20 ms, comme au clavier : envoyée d'un bloc, une saisie de plus d'une
+# quinzaine d'octets perd des caractères sur le port série de l'invité (fin de ligne comprise).
 console_envoyer() {
+  local i
   CONSOLE_POS=$(stat -c %s "$D/serial.log")
-  printf '%s\r' "$1" | socat -u - "UNIX-CONNECT:$D/serial.sock"
-  if [ "${2:-}" = secret ]; then echo "   console ← (secret)"; else echo "   console ← $1"; fi
+  { for ((i = 0; i < ${#1}; i++)); do printf '%s' "${1:i:1}"; sleep 0.02; done; printf '\r'; } |
+    socat -u - "UNIX-CONNECT:$D/serial.sock"
+  if [ "${2:-}" = secret ]; then echo "   console ← (secret)"
+  elif [ -z "$1" ]; then echo "   console ← Entrée"
+  else echo "   console ← $1"; fi
 }
+# releve <ERE à un groupe> : valeurs du groupe 1, une par ligne, dans CONSOLE_TEXTE.
+releve() { printf '%s\n' "$CONSOLE_TEXTE" | LC_ALL=C grep -Eo -- "$1" | LC_ALL=C sed -E "s/$1/\\1/"; }
 running() { [ -f "$LAB/vms/$1/qemu.pid" ] && kill -0 "$(cat "$LAB/vms/$1/qemu.pid")" 2>/dev/null; }
+# Période TOTP en cours (pas de 30 s).
+periode() { echo $(( $(date +%s) / 30 )); }
+# apres_periode <période> : attend le début de la période suivante (anti-rejeu de cloison-totp :
+# un code d'une période déjà acceptée est refusé).
+apres_periode() { while [ "$(periode)" -le "$1" ]; do sleep 1; done; }
 
 step "Premier démarrage de $VM"
-ATTENTE='login: '
-[ -n "$PC_DETECTION" ] && ATTENTE="($ATTENTE|$PC_DETECTION)"
-if console_attendre "$ATTENTE" 600; then
+# Appliance non initialisée : cloison-console remplace getty et ouvre le parcours ; une invite
+# de connexion d'emblée voudrait dire une image déjà initialisée (marqueur présent).
+if console_attendre "($PC_DETECTION|$PC_INVITE_LOGIN)" 600; then
   ok console.invite "après $(( $(date +%s) - T0 )) s depuis le début de l'essai"
 else
   ko console.invite "aucune invite après 10 min"; exit 1
@@ -284,7 +343,7 @@ fi
 BOOT=$CONSOLE_TEXTE
 PRET='CloisonOS (Flex|Locked) [^ ]+ is ready'
 si console.pret "$(printf '%s' "$BOOT" | grep -Eo "$PRET" | tail -1)" "écran final absent" contient "$BOOT" "$PRET"
-si console.nom "$HOTE (seed)" "invite sans le nom du seed $HOTE" contient "$BOOT" "\($HOTE\) \(ttyu0\)"
+si console.nom "$HOTE (seed), écran final" "écran final sans le nom du seed $HOTE" contient "$BOOT" "$HOTE +vtnet0 "
 MGMT=$(printf '%s' "$BOOT" | sed -n 's/.*vtnet1 \([0-9.]*\).*/\1/p' | tail -1)
 if [ -n "$MGMT" ]; then ok console.mgmt "vtnet1 $MGMT"
 else ko console.mgmt "adresse de vtnet1 absente de l'écran final"; MGMT=10.0.3.15; fi
@@ -293,53 +352,14 @@ inattendus=$(printf '%s' "$BOOT" | grep -a 'cloison-init' | grep -E '\.refused|l
   grep -vF "$REFUS_ATTENDUS" || true)
 si console.refus "seulement le refus attendu ($REFUS_ATTENDUS)" \
   "$(printf '%s' "$inattendus" | tr '\n' ';' | cut -c1-300)" [ -z "$inattendus" ]
+PARCOURS=0
+if contient "$BOOT" "$PC_DETECTION"; then
+  PARCOURS=1; ok console.parcours "accueil du parcours : appliance non initialisée"
+else
+  ko console.parcours "invite de connexion sans parcours : image déjà initialisée ?"
+fi
 
-# 4. Compte initial (cloisonos#17) ---------------------------------------------------------------
-COMPTE="" PHRASE="" GRAINE=""
-compte_initial() {
-  local r
-  if [ -z "$PC_DETECTION" ]; then
-    nd console.compte "en attente de cloisonos#17 (invite du parcours non définie)"; return
-  fi
-  if ! printf '%s' "$BOOT" | grep -Eq -- "$PC_DETECTION"; then
-    nd console.compte "invite du parcours absente : image sans cloisonos#17 ?"; return
-  fi
-  # Lecture depuis le début de la console (CONSOLE_POS vaut encore 0) : invites dans l'ordre.
-  if [ -n "$PC_INVITE_COMPTE" ]; then
-    console_attendre "$PC_INVITE_COMPTE" "$PC_DELAI" || { ko console.compte "demande du compte absente"; return; }
-    console_envoyer "$PC_COMPTE"
-  fi
-  COMPTE=$PC_COMPTE
-  console_attendre "$PC_PHRASE" "$PC_DELAI" || { ko console.compte "phrase de passe non affichée"; return; }
-  [[ $CONSOLE_TEXTE =~ $PC_PHRASE ]] && PHRASE=${BASH_REMATCH[1]}; SECRETS+=("$PHRASE")
-  si console.phrase "6 groupes de 5 lettres, alphabet B29" "forme inattendue" contient "$PHRASE" "$PC_FORME_PHRASE"
-  console_attendre "$PC_GRAINE" "$PC_DELAI" || { ko console.compte "graine TOTP non affichée"; return; }
-  [[ $CONSOLE_TEXTE =~ $PC_GRAINE ]] && GRAINE=${BASH_REMATCH[1]}; SECRETS+=("$GRAINE")
-  console_attendre "$PC_INVITE_CODE" "$PC_DELAI" || { ko console.compte "demande du premier code absente"; return; }
-  console_envoyer "$(totp "$GRAINE")" secret
-  console_attendre "$PC_SECOURS" "$PC_DELAI" || { ko console.compte "codes de secours non affichés"; return; }
-  r=$(printf '%s' "$CONSOLE_TEXTE" | grep -Eo -- "$PC_SECOURS" || true)
-  while read -r s; do [[ $s =~ $PC_SECOURS ]] && SECRETS+=("${BASH_REMATCH[1]}"); done <<< "$r"
-  ok console.secours "$(printf '%s\n' "$r" | grep -c .) codes affichés"
-  console_attendre "$PC_FIN" "$PC_DELAI" || { ko console.compte "fin du parcours absente"; return; }
-  ok console.compte "compte $COMPTE créé à la console"
-  # Connexion console avec le compte créé (phrase de passe puis code TOTP, rôle totp).
-  console_attendre "$PC_INVITE_LOGIN" "$PC_DELAI" || { ko console.connexion "invite de connexion absente"; return; }
-  console_envoyer "$COMPTE"
-  console_attendre "$PC_INVITE_MDP" 30 && console_envoyer "$PHRASE" secret
-  # Code de la fenêtre suivante : celui du parcours ne peut pas resservir.
-  sleep $(( 31 - $(date +%s) % 30 ))
-  console_attendre "$PC_INVITE_TOTP" 30 && console_envoyer "$(totp "$GRAINE")" secret
-  if console_attendre "$PC_SHELL" 30; then
-    ok console.connexion "connexion de $COMPTE à la console"; console_envoyer exit
-  else
-    ko console.connexion "connexion de $COMPTE refusée"
-  fi
-}
-step "Compte initial à la console (cloisonos#17)"
-compte_initial
-
-# 5. Aucun SSH ---------------------------------------------------------------------------------
+# 4. Aucun SSH ---------------------------------------------------------------------------------
 step "Aucun SSH (port 22 de mgmt redirigé par QEMU)"
 banniere() { timeout 8 socat -T6 -u "TCP:127.0.0.1:$1" - 2>/dev/null | head -c 64 | tr -cd '[:print:]' || true; }
 b=$(banniere "$(cat "$D/ssh.port")")
@@ -348,9 +368,9 @@ case "$b" in
   *) ok ssh.port22 "aucune bannière sur 127.0.0.1:$(cat "$D/ssh.port") → 22" ;;
 esac
 
-# 6. API à travers le relais -------------------------------------------------------------------
-step "API à travers le relais ($API_PREFIX, 127.0.0.1:$(( $(cat "$D/ssh.port") + 6221 )) → $MGMT:443)"
+# 5. API à travers le relais, avant le parcours ------------------------------------------------
 HP=$(( $(cat "$D/ssh.port") + 6221 ))
+step "API à travers le relais ($API_PREFIX, 127.0.0.1:$HP → $MGMT:443), appliance non initialisée"
 timeout 20 openssl s_client -connect "127.0.0.1:$HP" -servername "$HOTE" -showcerts </dev/null > "$TMP/s_client.txt" 2>/dev/null || true
 awk '/-----BEGIN CERTIFICATE-----/ { n++; f = 1 } f { print > (d "/cert" n ".pem") }
   /-----END CERTIFICATE-----/ { f = 0; close(d "/cert" n ".pem") }' d="$TMP" "$TMP/s_client.txt"
@@ -374,19 +394,148 @@ else
   RFP=$(openssl x509 -in "$RACINE" -noout -fingerprint -sha256 | sed 's/^.*=//')
   ok api.chaine "$n certificats, racine $RFP (à confronter au disque)"
 fi
-API_VUE=0
+# requete <nom> <méthode> <chemin> [options curl] : code HTTP, en-têtes dans $TMP/h, corps dans
+# $TMP/corps. Le chemin est complet (préfixe des routes compris).
+requete() {
+  local nom=$1 m=$2 r=$3; shift 3
+  local c
+  c=$(curl -sS --max-time 20 --proto '=https' --tlsv1.3 --cacert "$RACINE" \
+    --connect-to "$nom:443:127.0.0.1:$HP" -X "$m" -D "$TMP/h" -o "$TMP/corps" -w '%{http_code}' \
+    "$@" "https://$nom$r" 2>"$TMP/err") || c=curl$?
+  echo "$c"
+}
+entete() { tr -d '\r' < "$TMP/h" | grep -i "^$1:" | head -1 | sed 's/^[^:]*: *//'; }
+API_VUE=0 WEB_AVANT=""
 if [ -n "$RFP" ]; then
   API_VUE=1
-  # requete <nom> <méthode> <route> [options curl] : code HTTP, en-têtes dans $TMP/h.
-  requete() {
-    local nom=$1 m=$2 r=$3; shift 3
-    local c
-    c=$(curl -sS --max-time 20 --proto '=https' --tlsv1.3 --cacert "$RACINE" \
-      --connect-to "$nom:443:127.0.0.1:$HP" -X "$m" -D "$TMP/h" -o "$TMP/corps" -w '%{http_code}' \
-      "$@" "https://$nom$API_PREFIX$r" 2>"$TMP/err") || c=curl$?
-    echo "$c"
-  }
-  eq api.status "$(requete "$MGMT" GET /status)" 401
+  # Toute route, session comprise, reçoit 503 not_initialized, en JSON, avec Retry-After, sans
+  # atteindre cloison-authd.
+  c=$(requete "$MGMT" GET "$API_PREFIX/status")
+  ct=$(entete content-type) ra=$(entete retry-after)
+  if [ "$c" = 503 ] && grep -q '"error":"not_initialized"' "$TMP/corps" && contient "$ct" '^application/json' &&
+      [ -n "$ra" ]; then
+    ok api.fermee "503 not_initialized, $ct, Retry-After $ra"
+  else
+    ko api.fermee "$c, Content-Type « $ct », Retry-After « $ra », $(head -c 160 "$TMP/corps")"
+  fi
+  c=$(requete "$MGMT" POST "$API_PREFIX/session" -H 'Content-Type: application/json' \
+    --data '{"user":"essai-inconnu","password":"essai","code":"000000"}')
+  if [ "$c" = 503 ] && grep -q '"error":"not_initialized"' "$TMP/corps"; then
+    ok api.fermee.session "POST session : 503 not_initialized"
+  else ko api.fermee.session "POST session : $c, $(head -c 160 "$TMP/corps")"; fi
+  # Interface web (A37) : fichiers statiques servis même avant l'initialisation. Jugé après
+  # l'examen hors ligne, qui dit si l'image l'installe (cloison-apid -web).
+  WEB_AVANT="$(requete "$MGMT" GET /) $(entete content-type)"
+  echo "   GET / : $WEB_AVANT"
+else
+  nd api.fermee "aucune racine : requêtes vérifiées impossibles"
+fi
+
+# 6. Compte initial (cloisonos#17, B29) --------------------------------------------------------
+COMPTE=$PC_COMPTE PHRASE="" GRAINE="" SECOURS=() PERIODE=0
+# connexion <code> : connexion console du compte initial, phrase puis <code> (TOTP ou code de
+# secours) ; vrai si le menu s'ouvre.
+connexion() {
+  console_attendre "$PC_INVITE_LOGIN" "$PC_DELAI" || { echo "   invite de connexion absente"; return 1; }
+  LOGIN_TEXTE=$CONSOLE_TEXTE
+  console_envoyer "$COMPTE"
+  console_attendre "$PC_INVITE_MDP" 30 || { echo "   invite Password absente"; return 1; }
+  console_envoyer "$PHRASE" secret
+  console_attendre "$PC_INVITE_TOTP" 30 || { echo "   invite du code absente"; return 1; }
+  console_envoyer "$1" secret
+  console_attendre "($PC_MENU|$PC_REFUS)" 60 && contient "$CONSOLE_TEXTE" "$PC_MENU"
+}
+compte_initial() {
+  local t
+  [ "$PARCOURS" = 1 ] || { nd console.compte "parcours absent"; return; }
+  CONSOLE_POS=0
+  console_attendre "$PC_DETECTION" "$PC_DELAI" || { ko console.compte "accueil absent"; return; }
+  console_envoyer ""
+  # 1. Phrase de passe : relevée à l'invite de confirmation, saisie sans espaces.
+  console_attendre "$PC_CONFIRMER" "$PC_DELAI" || { ko console.compte "invite de confirmation absente"; return; }
+  t=$(releve "$PC_PHRASE" | head -1)
+  SECRETS+=("$t" "${t// /}")
+  si console.phrase "6 groupes de 5 lettres, alphabet B29 ($B29)" "forme inattendue (${#t} caractères)" \
+    contient "$t" "$PC_FORME_PHRASE"
+  PHRASE=${t// /}; t=""
+  [ -n "$PHRASE" ] || { ko console.compte "phrase de passe non relevée"; return; }
+  console_envoyer "$PHRASE" secret
+  # 2. TOTP : QR code, puis graine base32, premier code.
+  console_attendre "$PC_INVITE_QR" "$PC_DELAI" || { ko console.compte "phrase refusée ou étape TOTP absente"; return; }
+  console_envoyer ""
+  console_attendre "$PC_QR" "$PC_DELAI" || { ko console.qr "invite du QR code absente"; return; }
+  ok console.qr "QR code affiché, invite « (base32 ensuite) »"
+  console_envoyer ""
+  console_attendre "$PC_INVITE_CODE" "$PC_DELAI" || { ko console.compte "graine ou invite du premier code absente"; return; }
+  GRAINE=$(releve "$PC_GRAINE" | head -1)
+  SECRETS+=("$GRAINE")
+  [ -n "$GRAINE" ] || { ko console.graine "graine base32 non relevée"; return; }
+  si console.graine "graine base32 relevée (${#GRAINE} caractères), SHA256, 6 chiffres, 30 s" \
+    "algorithme inattendu" contient "$CONSOLE_TEXTE" "$PC_ALGO"
+  PERIODE=$(periode)
+  console_envoyer "$(totp "$GRAINE")" secret
+  # 3. Codes de secours, relevés à l'invite qui suit leur affichage.
+  console_attendre "$PC_FIN_SECOURS" "$PC_DELAI" || { ko console.totp "premier code refusé ou codes de secours absents"; return; }
+  ok console.totp "premier code TOTP accepté (calculé depuis la graine relevée)"
+  mapfile -t SECOURS < <(releve "$PC_SECOURS")
+  SECRETS+=("${SECOURS[@]}")
+  for t in "${SECOURS[@]}"; do SECRETS+=("${t// /}"); done
+  local mal=0
+  for t in "${SECOURS[@]}"; do contient "$t" "$PC_FORME_SECOURS" || mal=$((mal + 1)); done
+  if [ "${#SECOURS[@]}" = "$PC_NB_SECOURS" ] && [ "$mal" = 0 ]; then
+    ok console.secours "${#SECOURS[@]} codes relevés, 4 × 4 lettres B29"
+  else ko console.secours "${#SECOURS[@]} codes relevés, $mal de forme inattendue"; fi
+  console_envoyer ""
+  # 4. Ouverture : empreinte de la racine, puis retour à l'invite de connexion.
+  console_attendre "$PC_RETOUR" "$PC_DELAI" || { ko console.compte "fin du parcours absente"; return; }
+  if contient "$CONSOLE_TEXTE" "$PC_OUVERTE"; then ok console.compte "compte $COMPTE créé, appliance initialisée, API ouverte"
+  else ko console.compte "écran final du parcours inattendu"; fi
+  t=$(printf '%s\n' "$CONSOLE_TEXTE" | grep -Eo '([0-9A-F]{2}:){15}[0-9A-F]{2}' | paste -sd: -)
+  if [ -n "$RFP" ] && [ "$t" = "$RFP" ]; then ok console.empreinte "racine affichée = racine présentée par l'API"
+  else ko console.empreinte "affichée « $t », présentée « $RFP »"; fi
+  console_envoyer ""
+
+  # Connexion console : phrase, puis TOTP d'une période suivante (celui de l'enrôlement ne
+  # resservirait pas).
+  apres_periode "$PERIODE"
+  if connexion "$(totp "$GRAINE")"; then
+    ok console.connexion "connexion de $COMPTE : phrase de passe puis TOTP, menu ouvert"
+    si console.nom.login "($HOTE) (ttyu0) à l'invite de connexion" "invite de connexion sans $HOTE" \
+      contient "$LOGIN_TEXTE" "\($HOTE\) \(ttyu0\)"
+    PERIODE=$(periode)
+    console_envoyer 1
+    if console_attendre "$PC_MENU" 30 && contient "$CONSOLE_TEXTE" "Initialisation : [0-9-]+ [0-9:]+ UTC, compte initial $COMPTE" &&
+        contient "$CONSOLE_TEXTE" "API +: socket pr"; then
+      ok console.etat "menu État : initialisée, compte initial $COMPTE, socket de l'API présent"
+    else ko console.etat "$(printf '%s' "$CONSOLE_TEXTE" | grep -E 'Initialisation|API ' | tr '\n' ';' | cut -c1-200)"; fi
+    console_envoyer q
+  else
+    ko console.connexion "connexion de $COMPTE refusée : $(printf '%s' "$CONSOLE_TEXTE" | tail -3 | tr '\n' ' ' | cut -c1-200)"
+    return
+  fi
+  # Code de secours : accepté une fois à la place du TOTP, puis refusé au second usage.
+  [ "${#SECOURS[@]}" -gt 0 ] || return
+  t=${SECOURS[0]// /}
+  if connexion "$t" && contient "$CONSOLE_TEXTE" "$PC_SECOURS_ACCEPTE; $(( ${#SECOURS[@]} - 1 )) left"; then
+    ok console.secours.usage "code de secours accepté à la connexion, $(( ${#SECOURS[@]} - 1 )) restants"
+    console_envoyer q
+    if connexion "$t"; then ko console.secours.rejeu "code de secours accepté une seconde fois"; console_envoyer q
+    elif contient "$CONSOLE_TEXTE" "$PC_REFUS"; then ok console.secours.rejeu "second usage refusé (Login incorrect)"
+    else ko console.secours.rejeu "second usage : refus non constaté"; fi
+  else
+    ko console.secours.usage "code de secours refusé : $(printf '%s' "$CONSOLE_TEXTE" | tail -2 | tr '\n' ' ' | cut -c1-160)"
+  fi
+  t=""
+}
+step "Compte initial à la console (cloisonos#17, B29)"
+compte_initial
+# Retour à l'invite de connexion : la console reste dans un état propre pour l'arrêt.
+console_attendre "$PC_INVITE_LOGIN" 30 || true
+
+# 7. API ouverte -------------------------------------------------------------------------------
+step "API à travers le relais ($API_PREFIX), appliance initialisée"
+if [ "$API_VUE" = 1 ]; then
+  eq api.status "$(requete "$MGMT" GET "$API_PREFIX/status")" 401
   hd=$(tr -d '\r' < "$TMP/h" | tr '[:upper:]' '[:lower:]')
   manque=""
   for e in "strict-transport-security: max-age=" "x-content-type-options: nosniff" "referrer-policy: no-referrer" \
@@ -399,21 +548,21 @@ if [ -n "$RFP" ]; then
     "absents :$manque" [ -z "$manque" ]
   si api.erreur "JSON unauthenticated" "$(head -c 200 "$TMP/corps")" \
     grep -q '"error":"unauthenticated"' "$TMP/corps"
-  eq api.whoami "$(requete "$MGMT" GET /whoami)" 401
-  eq api.automatic "$(requete "$MGMT" GET /automatic)" 401
-  eq api.methode "$(requete "$MGMT" PUT /status)" 405
+  eq api.whoami "$(requete "$MGMT" GET "$API_PREFIX/whoami")" 401
+  eq api.automatic "$(requete "$MGMT" GET "$API_PREFIX/automatic")" 401
+  eq api.methode "$(requete "$MGMT" PUT "$API_PREFIX/status")" 405
   si api.allow "Allow: GET" "en-tête Allow: GET absent" grep -qi '^allow: GET' "$TMP/h"
-  eq api.inconnue "$(requete "$MGMT" GET /essai-route-inconnue)" 404
+  eq api.inconnue "$(requete "$MGMT" GET "$API_PREFIX/essai-route-inconnue")" 404
   # Identifiants inventés : 401 indistinct, délai plancher de 1,5 s. Un seul essai : la
   # limitation (10 échecs par 5 min) n'est pas approchée.
   t1=$(date +%s%N)
-  c=$(requete "$MGMT" POST /session -H 'Content-Type: application/json' \
+  c=$(requete "$MGMT" POST "$API_PREFIX/session" -H 'Content-Type: application/json' \
     --data '{"user":"essai-inconnu","password":"essai","code":"000000"}')
   ms=$(( ($(date +%s%N) - t1) / 1000000 ))
   if [ "$c" = 401 ] && [ "$ms" -ge 1500 ]; then ok api.session "401 après $ms ms"; else ko api.session "$c après $ms ms"; fi
-  eq api.nom "$(requete "$HOTE" GET /status)" 401
+  eq api.nom "$(requete "$HOTE" GET "$API_PREFIX/status")" 401
   # Témoins négatifs : nom absent du certificat, autre racine, TLS 1.2.
-  c=$(requete 127.0.0.1 GET /status)
+  c=$(requete 127.0.0.1 GET "$API_PREFIX/status")
   si api.nom.refus "127.0.0.1 refusé (absent du certificat)" "$c" [ "$c" = curl60 ]
   openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -keyout "$TMP/autre.key" \
     -out "$TMP/autre.pem" -subj /CN=essai-autre-racine -days 1 2>/dev/null
@@ -423,24 +572,28 @@ if [ -n "$RFP" ]; then
   c=$(curl -sS --max-time 20 --tls-max 1.2 --cacert "$RACINE" --connect-to "$MGMT:443:127.0.0.1:$HP" \
     -o /dev/null -w '%{http_code}' "https://$MGMT$API_PREFIX/status" 2>/dev/null) || c=curl$?
   case "$c" in curl35) ok api.tls12.refus "TLS 1.2 refusé" ;; *) ko api.tls12.refus "$c" ;; esac
-  # Compte initial : jamais admis à l'API (ADR-0018).
-  if [ -n "$PHRASE" ]; then
-    c=$(requete "$MGMT" POST /session -H 'Content-Type: application/json' --data @- <<EOF
-{"user":"$COMPTE","password":"$PHRASE","code":"$(totp "$GRAINE")"}
-EOF
-)
-    eq api.compte.initial "$c" 401
+  # Compte initial : jamais admis à l'API (ADR-0018), même avec des identifiants valables (code
+  # TOTP d'une période encore jamais servie). Corps passé par un tube, jamais par un fichier.
+  if [ -n "$PHRASE" ] && [ -n "$GRAINE" ]; then
+    apres_periode "$PERIODE"
+    c=$(printf '{"user":"%s","password":"%s","code":"%s"}' "$COMPTE" "$PHRASE" "$(totp "$GRAINE")" |
+      requete "$MGMT" POST "$API_PREFIX/session" -H 'Content-Type: application/json' --data-binary @-)
+    if [ "$c" = 401 ] && ! grep -q '"token"' "$TMP/corps"; then ok api.compte.initial "identifiants valables du compte initial : 401, aucun jeton"
+    else ko api.compte.initial "$c"; fi
+  else
+    nd api.compte.initial "compte initial non créé"
   fi
 else
   nd api.requetes "aucune racine : requêtes vérifiées impossibles"
 fi
+PHRASE="" GRAINE="" SECOURS=()
 
-# 7. Arrêt ACPI ----------------------------------------------------------------------------------
+# 8. Arrêt ACPI ----------------------------------------------------------------------------------
 step "Arrêt ACPI de $VM"
 s=$(lab stop "$VM")
 eq arret.acpi "$s" "arrêtée"
 
-# 8. Examen hors ligne -------------------------------------------------------------------------
+# 9. Examen hors ligne -------------------------------------------------------------------------
 step "Examen hors ligne (copie et export en lecture seule sur $OUTIL)"
 i=0
 until outil 'doas true && ! pgrep -f "[n]uageinit" >/dev/null' </dev/null; do
@@ -458,7 +611,7 @@ TOLERES=$(sed -n 's/^cloison_tolerated_interpreters: *\[\(.*\)\]/\1/p' "$DEF" | 
 echo "   interpréteurs interdits ($DEF) : $INTERP ; tolérés : ${TOLERES:-aucun}"
 sleep 3
 {
-  printf 'INTERP=%s\nTOLERES=%s\nHOTE=%s\nIID=%s\n' "'$INTERP'" "'$TOLERES'" "'$HOTE'" "'$IID'"
+  printf 'INTERP=%s\nTOLERES=%s\nHOTE=%s\nIID=%s\nCOMPTE=%s\n' "'$INTERP'" "'$TOLERES'" "'$HOTE'" "'$IID'" "'$COMPTE'"
   cat <<'EOF'
 # Exécuté par root sur la VM d'outillage. Lignes « R|contrôle|état|détail » et « V|clé|valeur ».
 set -u
@@ -545,6 +698,27 @@ o=$(find "$R" ! \( $uids \) 2>/dev/null | head -3 | sed "s|^$R||" | tr '\n' ' ')
 [ -n "$o" ] && c="$c fichiers:$o"
 [ -z "$c" ] && r gen.compte réussi "aucun compte cloison, aucune règle doas, aucun fichier sans propriétaire" ||
   r gen.compte échoué "restes :$c"
+# Compte initial (B29) : compte de la console seule, jamais membre de wheel, cloison-admin ni
+# operator (groupe principal compris) ; marqueur d'initialisation absent de l'export.
+p=$(grep "^$COMPTE:" "$R/etc/passwd" || true)
+if [ -z "$p" ]; then r compte.groupes échoué "compte $COMPTE absent de la copie"
+else
+  gid=$(echo "$p" | cut -d: -f4) bad=""
+  for g in wheel cloison-admin operator; do
+    l=$(grep "^$g:" "$R/etc/group" || true)
+    [ -n "$l" ] || { [ "$g" = cloison-admin ] && bad="$bad groupe-cloison-admin-absent"; continue; }
+    echo "$l" | cut -d: -f4 | tr ',' '\n' | grep -qx "$COMPTE" && bad="$bad $g"
+    [ "$(echo "$l" | cut -d: -f3)" = "$gid" ] && bad="$bad $g(principal)"
+  done
+  sh=$(echo "$p" | cut -d: -f7) hm=$(echo "$p" | cut -d: -f6)
+  [ -z "$bad" ] && r compte.groupes réussi "$COMPTE ni dans wheel, ni dans cloison-admin, ni dans operator ; shell $sh, répertoire $hm" ||
+    r compte.groupes échoué "$COMPTE membre de :$bad"
+fi
+M=var/db/cloison-console/initialized
+[ ! -e "$F/$M" ] && [ -s "$R/$M" ] && r compte.marqueur réussi "/$M absent de l'export, posé par le parcours" ||
+  r compte.marqueur échoué "/$M : export $([ -e "$F/$M" ] && echo oui || echo non), instance $([ -s "$R/$M" ] && echo oui || echo non)"
+# Interface web : installée si cloison-apid reçoit -web (rôle api du dépôt build).
+grep -Eq -- '-web[ =]' "$R/usr/local/etc/rc.d/cloison_apid" 2>/dev/null && v web.installee oui || v web.installee non
 v nom.defaut "$(sed -n 's/^hostname="\{0,1\}\([^"]*\)"\{0,1\}$/\1/p' "$F/etc/rc.conf" | tail -1)"
 v hostid.etiquette "$(zdb -l "/dev/$(gpart show -p "$(disque copie)" | awk '$4 == "freebsd-zfs" { print $3 }')" 2>/dev/null | awk '$1 == "hostid:" { print $2; exit }')"
 
@@ -585,6 +759,14 @@ g1=$(val guid.ref) g2=$(val guid.copie)
 if [ -n "$g1" ] && [ -n "$g2" ] && [ "$g1" != "$g2" ]; then ok gen.guid "export $g1, instance $g2 (zpool reguid)"
 else ko gen.guid "export « $g1 », instance « $g2 »"; fi
 
+# Interface web (A37) : GET / servi avant l'initialisation, si l'image l'installe.
+if [ -z "$WEB_AVANT" ]; then nd api.web "pas de requête"
+elif [ "$(val web.installee)" = oui ]; then
+  case "$WEB_AVANT" in "200 text/html"*) ok api.web "GET / avant le parcours : $WEB_AVANT (A37)" ;;
+    *) ko api.web "GET / avant le parcours : $WEB_AVANT, attendu 200 text/html (A37)" ;; esac
+else
+  nd api.web "interface web non installée par l'image (cloison-apid sans -web) ; GET / : $WEB_AVANT"
+fi
 # Racine : celle que curl a épinglée doit être celle du disque et du journal de cloison-apid,
 # absente de l'export, différente de celle effacée à la construction.
 RD=$(val racine.disque) RJ=$(val racine.journal)
@@ -603,7 +785,7 @@ case "$o" in *"depuis 10.0.3.2"*) ok api.relais "cloison-authd voit l'origine 10
   *) if [ "$API_VUE" = 1 ]; then ko api.relais "origine non journalisée ($o)"; else nd api.relais "pas de requête"; fi ;;
 esac
 
-# 9. Export intact ---------------------------------------------------------------------------------
+# 10. Export intact ---------------------------------------------------------------------------------
 step "Export intact"
 H1=$(sha256sum "$QCOW" | cut -c1-64)
 eq export.intact "$H1" "$H0"
