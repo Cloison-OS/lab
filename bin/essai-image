@@ -875,7 +875,9 @@ c=""
 grep -Eq '^cloison:' "$R/etc/passwd" && c="$c passwd"
 grep -Eq '^cloison:' "$R/etc/group" && c="$c groupe"
 grep -Eq '^wheel:.*[:,]cloison(,|$)' "$R/etc/group" && c="$c wheel"
-grep -qsw cloison "$R/usr/local/etc/doas.conf" && c="$c doas"
+# Règle doas du compte de construction « cloison » (mot entier, séparé par des blancs) ; la règle de la
+# console (« cloisonos » et « cloison-console », cloisonos#23) est légitime.
+grep -Eqs '(^|[[:space:]])cloison([[:space:]]|$)' "$R/usr/local/etc/doas.conf" && c="$c doas"
 [ -e "$R/home/cloison" ] && c="$c /home/cloison"
 # Fichiers à un uid sans compte dans l'image (reste d'un compte retiré).
 uids=$(awk -F: '{ printf "%s-uid %s", (n++ ? " -o " : ""), $3 }' "$R/etc/passwd")
@@ -909,17 +911,19 @@ if [ -n "$ADMIN" ]; then
   p=$(grep "^$ADMIN:" "$R/etc/passwd" || true)
   if [ -z "$p" ]; then r admin.groupes échoué "compte $ADMIN absent de la copie"
   else
-    gid=$(echo "$p" | cut -d: -f4) bad="" in=""
+    gid=$(echo "$p" | cut -d: -f4) bad="" dansadmin=""
     for l in $(cut -d: -f1,3,4 "$R/etc/group"); do
-      g=${l%%:*} rest=${l#*:} ggid=${rest%%:*} mem=${rest#*:}
+      # Affectations séparées : sh de FreeBSD ne lit pas, dans une même commande, une variable
+      # affectée juste avant (set -u l'arrête).
+      g=${l%%:*}; rest=${l#*:}; ggid=${rest%%:*}; mem=${rest#*:}
       if echo "$mem" | tr ',' '\n' | grep -qx "$ADMIN" || [ "$ggid" = "$gid" ]; then
-        case "$g" in cloison-admin) in=1 ;; "$ADMIN") ;; *) bad="$bad $g" ;; esac
+        case "$g" in cloison-admin) dansadmin=1 ;; "$ADMIN") ;; *) bad="$bad $g" ;; esac
       fi
     done
     sh=$(echo "$p" | cut -d: -f7)
-    [ -n "$in" ] && [ -z "$bad" ] && [ "$sh" = /usr/sbin/nologin ] &&
+    [ -n "$dansadmin" ] && [ -z "$bad" ] && [ "$sh" = /usr/sbin/nologin ] &&
       r admin.groupes réussi "$ADMIN : cloison-admin et son groupe seulement, shell $sh" ||
-      r admin.groupes échoué "$ADMIN : cloison-admin ${in:+oui}${in:-non}, autres :${bad:- aucun}, shell $sh"
+      r admin.groupes échoué "$ADMIN : cloison-admin $([ -n "$dansadmin" ] && echo oui || echo non), autres :${bad:- aucun}, shell $sh"
   fi
   grep -q "^$ADMIN:" "$F/etc/passwd" && r admin.export échoué "$ADMIN dans l'export" ||
     r admin.export réussi "aucun compte d'administration dans l'export"
