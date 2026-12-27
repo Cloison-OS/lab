@@ -25,7 +25,7 @@ jobs:
 
       # shellcheck est fourni par l'image du runner.
       - name: shellcheck
-        run: shellcheck bin/lab ci/smoke.sh
+        run: shellcheck bin/lab bin/build-image ci/smoke.sh
 
   smoke:
     name: Banc (VM FreeBSD 15.2 de bout en bout)
