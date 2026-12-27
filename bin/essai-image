@@ -13,27 +13,37 @@
 #   3. aucun SSH : rien ne répond sur le port 22 redirigé (témoin : la VM d'outillage, qui a sshd) ;
 #   4. API à travers le relais, avant le parcours : chaîne présentée, racine auto-signée retenue,
 #      puis curl vérifié par cette seule racine (--cacert) et sur le nom ; API fermée
-#      (503 not_initialized), interface web servie si l'image l'installe (A37) ;
+#      (503 not_initialized), interface web servie (200 HTML, CSP), A37 ;
 #   5. compte initial à la console (cloisonos#17, B29) : parcours piloté par ses invites
 #      (variables PC_* ci-dessous), phrase de passe, graine TOTP et codes de secours relevés en
 #      mémoire seulement ; connexion console (phrase, puis TOTP d'une période suivante), menu
-#      État ; code de secours accepté une fois, refusé au second usage ;
-#   6. API ouverte : réponses sans session, en-têtes, refus du compte initial ;
+#      État ; code de secours accepté une fois, refusé au second usage. Phrase saisie avec ses
+#      espaces d'origine à la confirmation et à la connexion (helpers#16) ;
+#   5b. compte d'administration depuis le menu du compte initial (cloisonos#23) : même parcours
+#      (variables PA_*), confirmation avec les espaces ; « non disponible » si l'image n'a pas
+#      l'entrée du menu ;
+#   6. API ouverte : réponses sans session, en-têtes, refus du compte initial ; compte
+#      d'administration : session (201), whoami, CLI (--cli), interface web par cookie et jeton
+#      anti-CSRF, phrase avec espaces (pam_cloison_passphrase, sinon « non disponible ») ;
 #   7. arrêt ACPI, puis examen hors ligne : la copie et l'export sont attachés en lecture seule à
 #      une VM d'outillage FreeBSD (« essai-outil », image officielle), pools importés en lecture
 #      seule. La racine épinglée est confrontée à celle du disque et au journal de cloison-apid ;
 #      aucun interpréteur (liste du contrôle bloquant de finalize, dépôt build), aucun SSH,
 #      généralisation (hostid, GUID du pool, compte de construction), journal de cloison-init,
-#      compte initial hors de wheel et de cloison-admin.
+#      compte initial hors de wheel et de cloison-admin, compte d'administration dans
+#      cloison-admin seulement, sans shell.
 # Rapport dans essais/<image>-<horodatage>/ (non versionné) : rapport.txt, journal de l'essai,
 # consoles série (secrets du compte initial retirés), chaîne présentée. Code de sortie 1 si un
 # contrôle échoue ; une étape « non disponible » n'est pas comptée comme réussie.
 #
-# Usage : bin/essai-image [--exiger-signature] [--garder-vm] [--rapports <rép.>] <export | qcow2>
+# Usage : bin/essai-image [--exiger-signature] [--garder-vm] [--rapports <rép.>] [--cli <binaire>]
+#                         <export | qcow2>
 #   --exiger-signature  échoue si SHA256SUMS.p7s est absent (sinon : signalé, non bloquant)
 #   --garder-vm         garde les VM essai et essai-outil (arrêtée et en marche) ; sinon supprimées.
 #                       La console série de la VM essai garde alors les secrets du parcours.
 #   --rapports <rép.>   répertoire des rapports (défaut : essais/ du banc, ESSAI_RAPPORTS)
+#   --cli <binaire>     CLI cloison pour Linux, binaire de test (étiquette e2e, -stdin), compilé
+#                       sur build0 ; sans elle, les contrôles de la CLI sont « non disponibles »
 # Dépôt build (liste des interpréteurs, certificat épinglé) : CLOISON_BUILD, défaut
 # ~/cloisonos/github/build. Ports du banc à partir de LAB_PORT_MIN (défaut 2322 ici).
 set -euo pipefail
@@ -85,20 +95,34 @@ PC_SECOURS_ACCEPTE='Recovery code accepted'
 PC_REFUS='Login incorrect'
 PC_MENU='^Choix : '
 
+# Compte d'administration (cloisonos#23) : entrée du menu du compte initial, même parcours que
+# le compte initial (invites PC_* de la phrase, du QR code, de la graine et des codes de secours).
+PA_COMPTE=essai-admin                   # nom donné à l'invite du nom
+PA_ENTREE="^ +2\\. Cr.+er un compte d'administration"  # entrée du menu → 2
+PA_NOM='^Nom du compte \('              # → PA_COMPTE
+PA_OUVERT="compte d'administration .+ ouvert\\."
+PA_ADRESSE="Adresse d'administration : (https://[^ ]+)"
+PA_RETOUR='revenir au menu\. '          # → Entrée, puis menu
+# Phrase de passe saisie avec ses espaces d'origine (helpers#16) : refus de cloison-console qui
+# ne l'accepte pas encore (« espaces »), suivi d'une saisie sans espaces.
+PC_REFUS_ESPACES='espaces mal plac|refuse les espaces'
+
+usage() { sed -n '/^# Usage/,/^# ~\/cloisonos/p' "$0"; exit 2; }
 die() { echo "essai-image : ÉCHEC : $*" >&2; exit 1; }
 
-EXIGER_SIG=0 GARDER=0 SRC="" RAPPORTS=${ESSAI_RAPPORTS:-}
+EXIGER_SIG=0 GARDER=0 SRC="" RAPPORTS=${ESSAI_RAPPORTS:-} CLI=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --exiger-signature) EXIGER_SIG=1; shift ;;
     --garder-vm) GARDER=1; shift ;;
-    --rapports) [ $# -ge 2 ] || { sed -n '32,38p' "$0"; exit 2; }; RAPPORTS=$2; shift 2 ;;
+    --rapports) [ $# -ge 2 ] || usage; RAPPORTS=$2; shift 2 ;;
+    --cli) [ $# -ge 2 ] || usage; CLI=$(readlink -f "$2"); shift 2 ;;
     --totp-rfc6238) SRC=--totp; shift ;;   # auto-contrôle de la fonction totp (CI)
-    -*) sed -n '32,38p' "$0"; exit 2 ;;
-    *) [ -z "$SRC" ] || { sed -n '32,38p' "$0"; exit 2; }; SRC=$1; shift ;;
+    -*) usage ;;
+    *) [ -z "$SRC" ] || usage; SRC=$1; shift ;;
   esac
 done
-[ -n "$SRC" ] || { sed -n '32,38p' "$0"; exit 2; }
+[ -n "$SRC" ] || usage
 
 # TOTP (RFC 6238, 6 chiffres, pas de 30 s) depuis une graine base32 : totp <graine> [heure]
 # [sha1|sha256|sha512], SHA-256 par défaut (cloison-totp, graine HMAC-SHA-256). La graine est
@@ -426,21 +450,37 @@ if [ -n "$RFP" ]; then
   # Interface web (A37) : fichiers statiques servis même avant l'initialisation. Jugé après
   # l'examen hors ligne, qui dit si l'image l'installe (cloison-apid -web).
   WEB_AVANT="$(requete "$MGMT" GET /) $(entete content-type)"
+  WEB_CSP=$(entete content-security-policy)
   echo "   GET / : $WEB_AVANT"
 else
   nd api.fermee "aucune racine : requêtes vérifiées impossibles"
 fi
 
 # 6. Compte initial (cloisonos#17, B29) --------------------------------------------------------
-COMPTE=$PC_COMPTE PHRASE="" GRAINE="" SECOURS=() PERIODE=0
-# connexion <code> : connexion console du compte initial, phrase puis <code> (TOTP ou code de
-# secours) ; vrai si le menu s'ouvre.
+COMPTE=$PC_COMPTE PHRASE="" PHRASE_G="" GRAINE="" SECOURS=() PERIODE=0 CONS_ESPACES=""
+# confirmer <contrôle> <phrase groupée> : confirmation avec les espaces d'origine (helpers#16) ;
+# une console qui les refuse encore (« non disponible ») reçoit ensuite la phrase sans espaces.
+# Vrai si l'étape du TOTP s'ouvre.
+confirmer() {
+  console_envoyer "$2" secret
+  console_attendre "($PC_INVITE_QR|$PC_REFUS_ESPACES)" "$PC_DELAI" || return 1
+  if contient "$CONSOLE_TEXTE" "$PC_REFUS_ESPACES"; then
+    nd "$1" "saisie avec les espaces d'origine refusée par cette image (helpers#16) : sans espaces"
+    console_attendre "$PC_CONFIRMER" 30 || return 1
+    console_envoyer "${2// /}" secret
+    console_attendre "$PC_INVITE_QR" "$PC_DELAI" || return 1
+  else
+    ok "$1" "phrase confirmée avec ses espaces d'origine (helpers#16)"
+  fi
+}
+# connexion <code> [phrase] : connexion console du compte initial, phrase (défaut : sans espaces)
+# puis <code> (TOTP ou code de secours) ; vrai si le menu s'ouvre.
 connexion() {
   console_attendre "$PC_INVITE_LOGIN" "$PC_DELAI" || { echo "   invite de connexion absente"; return 1; }
   LOGIN_TEXTE=$CONSOLE_TEXTE
   console_envoyer "$COMPTE"
   console_attendre "$PC_INVITE_MDP" 30 || { echo "   invite Password absente"; return 1; }
-  console_envoyer "$PHRASE" secret
+  console_envoyer "${2:-$PHRASE}" secret
   console_attendre "$PC_INVITE_TOTP" 30 || { echo "   invite du code absente"; return 1; }
   console_envoyer "$1" secret
   console_attendre "($PC_MENU|$PC_REFUS)" 60 && contient "$CONSOLE_TEXTE" "$PC_MENU"
@@ -451,17 +491,16 @@ compte_initial() {
   CONSOLE_POS=0
   console_attendre "$PC_DETECTION" "$PC_DELAI" || { ko console.compte "accueil absent"; return; }
   console_envoyer ""
-  # 1. Phrase de passe : relevée à l'invite de confirmation, saisie sans espaces.
+  # 1. Phrase de passe : relevée à l'invite de confirmation, saisie avec ses espaces.
   console_attendre "$PC_CONFIRMER" "$PC_DELAI" || { ko console.compte "invite de confirmation absente"; return; }
   t=$(releve "$PC_PHRASE" | head -1)
   SECRETS+=("$t" "${t// /}")
   si console.phrase "6 groupes de 5 lettres, alphabet B29 ($B29)" "forme inattendue (${#t} caractères)" \
     contient "$t" "$PC_FORME_PHRASE"
-  PHRASE=${t// /}; t=""
+  PHRASE=${t// /} PHRASE_G=$t; t=""
   [ -n "$PHRASE" ] || { ko console.compte "phrase de passe non relevée"; return; }
-  console_envoyer "$PHRASE" secret
+  confirmer console.phrase.espaces "$PHRASE_G" || { ko console.compte "phrase refusée ou étape TOTP absente"; return; }
   # 2. TOTP : QR code, puis graine base32, premier code.
-  console_attendre "$PC_INVITE_QR" "$PC_DELAI" || { ko console.compte "phrase refusée ou étape TOTP absente"; return; }
   console_envoyer ""
   console_attendre "$PC_QR" "$PC_DELAI" || { ko console.qr "invite du QR code absente"; return; }
   ok console.qr "QR code affiché, invite « (base32 ensuite) »"
@@ -526,9 +565,75 @@ compte_initial() {
     ko console.secours.usage "code de secours refusé : $(printf '%s' "$CONSOLE_TEXTE" | tail -2 | tr '\n' ' ' | cut -c1-160)"
   fi
   t=""
+  # Connexion avec les espaces d'origine (pam_cloison_passphrase, helpers#16) : jugée après
+  # l'examen hors ligne, qui dit si l'image a le module.
+  apres_periode "$PERIODE"
+  if connexion "$(totp "$GRAINE")" "$PHRASE_G"; then CONS_ESPACES=acceptée; console_envoyer q
+  else CONS_ESPACES=refusée; fi
+  PERIODE=$(periode)
+}
+
+# Compte d'administration (cloisonos#23), depuis le menu du compte initial.
+ADMIN="" APHRASE="" APHRASE_G="" AGRAINE="" APERIODE=0 AADRESSE=""
+compte_admin() {
+  local t s codes
+  [ -n "$GRAINE" ] || { nd admin.compte "compte initial non créé"; return; }
+  apres_periode "$PERIODE"
+  connexion "$(totp "$GRAINE")" || { ko admin.compte "connexion du compte initial refusée"; return; }
+  PERIODE=$(periode)
+  if ! contient "$CONSOLE_TEXTE" "$PA_ENTREE"; then
+    nd admin.compte "entrée « Créer un compte d'administration » absente du menu de cette image (cloisonos#23)"
+    console_envoyer q; return
+  fi
+  ok admin.entree "entrée 2 du menu du compte initial"
+  console_envoyer 2
+  console_attendre "$PA_NOM" "$PC_DELAI" || { ko admin.compte "invite du nom absente : $(printf '%s' "$CONSOLE_TEXTE" | tail -2 | tr '\n' ' ' | cut -c1-160)"; console_envoyer q; return; }
+  # Nom réservé, puis nom d'un compte système : refusés, l'invite revient.
+  console_envoyer root
+  if console_attendre "$PA_NOM" 30 && contient "$CONSOLE_TEXTE" 'nom r.+serv'; then ok admin.nom.reserve "root refusé"
+  else ko admin.nom.reserve "root : refus non constaté"; fi
+  console_envoyer daemon
+  if console_attendre "$PA_NOM" 30 && contient "$CONSOLE_TEXTE" 'compte daemon existe'; then ok admin.nom.systeme "daemon (compte système) refusé"
+  else ko admin.nom.systeme "daemon : refus non constaté"; fi
+  console_envoyer "$PA_COMPTE"
+  console_attendre "$PC_CONFIRMER" "$PC_DELAI" || { ko admin.compte "invite de confirmation absente"; return; }
+  t=$(releve "$PC_PHRASE" | head -1)
+  SECRETS+=("$t" "${t// /}")
+  APHRASE=${t// /} APHRASE_G=$t; t=""
+  si admin.phrase "6 groupes de 5 lettres, alphabet B29" "forme inattendue" contient "$APHRASE_G" "$PC_FORME_PHRASE"
+  confirmer admin.phrase.espaces "$APHRASE_G" || { ko admin.compte "phrase refusée ou étape TOTP absente"; return; }
+  console_envoyer ""
+  console_attendre "$PC_QR" "$PC_DELAI" || { ko admin.qr "invite du QR code absente"; return; }
+  console_envoyer ""
+  console_attendre "$PC_INVITE_CODE" "$PC_DELAI" || { ko admin.compte "graine absente"; return; }
+  AGRAINE=$(releve "$PC_GRAINE" | head -1)
+  SECRETS+=("$AGRAINE")
+  [ -n "$AGRAINE" ] || { ko admin.graine "graine non relevée"; return; }
+  APERIODE=$(periode)
+  console_envoyer "$(totp "$AGRAINE")" secret
+  console_attendre "$PC_FIN_SECOURS" "$PC_DELAI" || { ko admin.totp "premier code refusé ou codes de secours absents"; return; }
+  mapfile -t codes < <(releve "$PC_SECOURS")
+  SECRETS+=("${codes[@]}")
+  for s in "${codes[@]}"; do SECRETS+=("${s// /}"); done
+  si admin.totp "premier code accepté, ${#codes[@]} codes de secours" "${#codes[@]} codes de secours" [ "${#codes[@]}" = "$PC_NB_SECOURS" ]
+  codes=()
+  console_envoyer ""
+  console_attendre "$PA_RETOUR" "$PC_DELAI" || { ko admin.compte "écran final absent"; return; }
+  AADRESSE=$(releve "$PA_ADRESSE" | head -1)
+  t=$(printf '%s\n' "$CONSOLE_TEXTE" | grep -Eo '([0-9A-F]{2}:){15}[0-9A-F]{2}' | paste -sd: -)
+  if contient "$CONSOLE_TEXTE" "$PA_OUVERT" && [ -n "$AADRESSE" ] && [ "$t" = "$RFP" ] && contient "$CONSOLE_TEXTE" 'Connectez-vous'; then
+    ADMIN=$PA_COMPTE
+    ok admin.compte "compte $ADMIN ouvert ; écran final : $AADRESSE, racine = racine présentée"
+  else ko admin.compte "écran final : adresse « $AADRESSE », racine « $t »"; fi
+  console_envoyer ""
+  console_attendre "$PC_MENU" 30 || true
+  console_envoyer q
 }
 step "Compte initial à la console (cloisonos#17, B29)"
 compte_initial
+console_attendre "$PC_INVITE_LOGIN" 30 || true
+step "Compte d'administration depuis le menu de la console (cloisonos#23)"
+compte_admin
 # Retour à l'invite de connexion : la console reste dans un état propre pour l'arrêt.
 console_attendre "$PC_INVITE_LOGIN" 30 || true
 
@@ -586,7 +691,86 @@ if [ "$API_VUE" = 1 ]; then
 else
   nd api.requetes "aucune racine : requêtes vérifiées impossibles"
 fi
-PHRASE="" GRAINE="" SECOURS=()
+
+# Compte d'administration (cloisonos#23) : seul accès à l'API, à la CLI et au web. Chaque
+# session prend le code d'une période encore jamais servie (anti-rejeu). Corps et identifiants
+# passent par des tubes, jamais par un fichier ni la ligne de commande.
+API_ESPACES=""
+# session_admin <phrase> [transport] : corps de POST /v0/session dans CORPS_S (en mémoire).
+CORPS_S=""
+session_admin() {
+  apres_periode "$APERIODE"
+  CORPS_S=$(printf '{"user":"%s","password":"%s","code":"%s"%s}' "$ADMIN" "$1" "$(totp "$AGRAINE")" \
+    "${2:+,\"transport\":\"$2\"}")
+  APERIODE=$(periode)
+}
+step "API, CLI et interface web avec le compte d'administration (cloisonos#23)"
+if [ "$API_VUE" = 1 ] && [ -n "$ADMIN" ]; then
+  # Jeton Bearer : session, whoami, status, fermeture.
+  session_admin "$APHRASE"
+  c=$(printf '%s' "$CORPS_S" | requete "$MGMT" POST "$API_PREFIX/session" -H 'Content-Type: application/json' --data-binary @-)
+  TOK=$(sed -n 's/.*"token":"\([^"]*\)".*/\1/p' "$TMP/corps"); : > "$TMP/corps"
+  if [ "$c" = 201 ] && [ -n "$TOK" ]; then ok admin.api.session "POST $API_PREFIX/session : 201, jeton"
+  else ko admin.api.session "$c"; fi
+  if [ -n "$TOK" ]; then
+    c=$(printf 'Authorization: Bearer %s\n' "$TOK" | requete "$MGMT" GET "$API_PREFIX/whoami" -H @-)
+    if [ "$c" = 200 ] && grep -q "\"user\":\"$ADMIN\"" "$TMP/corps"; then ok admin.api.whoami "200, compte $ADMIN"
+    else ko admin.api.whoami "$c $(head -c 160 "$TMP/corps")"; fi
+    eq admin.api.status "$(printf 'Authorization: Bearer %s\n' "$TOK" | requete "$MGMT" GET "$API_PREFIX/status" -H @-)" 200
+    eq admin.api.logout "$(printf 'Authorization: Bearer %s\n' "$TOK" | requete "$MGMT" DELETE "$API_PREFIX/session" -H @-)" 204
+  fi
+  TOK=""
+  # CLI : binaire de test (-stdin), session dans un répertoire propre à l'essai.
+  if [ -n "$CLI" ] && [ -x "$CLI" ]; then
+    cli() { XDG_CONFIG_HOME=$TMP/cli timeout 60 "$CLI" -api "127.0.0.1:$HP" -server-name "$MGMT" "$@" 2>&1; }
+    apres_periode "$APERIODE"
+    o=$(printf '%s\n%s\n' "$APHRASE" "$(totp "$AGRAINE")" | cli -stdin -fingerprint "$RFP" -user "$ADMIN" login) && rc=0 || rc=$?
+    APERIODE=$(periode)
+    si admin.cli.login "cloison login : racine vérifiée par l'empreinte, session ouverte" "code $rc : $(printf '%s' "$o" | tail -1)" [ "$rc" = 0 ]
+    o=$(cli whoami) && rc=0 || rc=$?
+    si admin.cli.whoami "cloison whoami : $ADMIN" "code $rc : $(printf '%s' "$o" | tail -1)" contient "$o" "$ADMIN"
+    o=$(cli status) && rc=0 || rc=$?
+    si admin.cli.status "cloison status : $(printf '%s' "$o" | head -1)" "code $rc : $(printf '%s' "$o" | tail -1)" [ "$rc" = 0 ]
+    o=$(cli logout) && rc=0 || rc=$?
+    si admin.cli.logout "cloison logout : jeton révoqué" "code $rc : $(printf '%s' "$o" | tail -1)" [ "$rc" = 0 ]
+  else
+    nd admin.cli "binaire de la CLI non fourni (--cli)"
+  fi
+  # Interface web : page servie, session par cookie, jeton anti-CSRF, page d'état.
+  session_admin "$APHRASE" cookie
+  c=$(printf '%s' "$CORPS_S" | requete "$MGMT" POST "$API_PREFIX/session" -H 'Content-Type: application/json' \
+    -H "Origin: https://$MGMT" -c "$TMP/jar" --data-binary @-)
+  CSRF=$(sed -n 's/.*"csrf_token":"\([^"]*\)".*/\1/p' "$TMP/corps")
+  if [ "$c" = 201 ] && [ -n "$CSRF" ] && ! grep -q '"token"' "$TMP/corps" && grep -q '__Host-cloison-session' "$TMP/jar"; then
+    ok admin.web.session "201 : cookie __Host-cloison-session, csrf_token, aucun jeton dans le corps"
+  else ko admin.web.session "$c"; fi
+  if [ -n "$CSRF" ]; then
+    c=$(requete "$MGMT" GET / -b "$TMP/jar")
+    si admin.web.page "GET / avec le cookie : 200 HTML" "$c $(entete content-type)" contient "$c $(entete content-type)" '^200 text/html'
+    c=$(requete "$MGMT" GET "$API_PREFIX/whoami" -b "$TMP/jar")
+    if [ "$c" = 200 ] && grep -q "\"user\":\"$ADMIN\"" "$TMP/corps" && grep -q '"csrf_token"' "$TMP/corps"; then
+      ok admin.web.whoami "whoami par cookie : 200, $ADMIN, csrf_token rendu"
+    else ko admin.web.whoami "$c"; fi
+    eq admin.web.status "$(requete "$MGMT" GET "$API_PREFIX/status" -b "$TMP/jar")" 200
+    eq admin.web.csrf "$(requete "$MGMT" DELETE "$API_PREFIX/session" -b "$TMP/jar" -H "Origin: https://$MGMT")" 403
+    c=$(printf 'X-CSRF-Token: %s\n' "$CSRF" | requete "$MGMT" DELETE "$API_PREFIX/session" -b "$TMP/jar" -H "Origin: https://$MGMT" -H @-)
+    eq admin.web.logout "$c" 204
+    eq admin.web.ferme "$(requete "$MGMT" GET "$API_PREFIX/whoami" -b "$TMP/jar")" 401
+  fi
+  CSRF=""
+  [ -f "$TMP/jar" ] && shred -u "$TMP/jar"
+  # Phrase avec ses espaces d'origine à l'API (pam_cloison_passphrase) : jugée hors ligne.
+  session_admin "$APHRASE_G"
+  c=$(printf '%s' "$CORPS_S" | requete "$MGMT" POST "$API_PREFIX/session" -H 'Content-Type: application/json' --data-binary @-)
+  if [ "$c" = 201 ]; then
+    API_ESPACES=acceptée
+    TOK=$(sed -n 's/.*"token":"\([^"]*\)".*/\1/p' "$TMP/corps"); : > "$TMP/corps"
+    printf 'Authorization: Bearer %s\n' "$TOK" | requete "$MGMT" DELETE "$API_PREFIX/session" -H @- >/dev/null; TOK=""
+  else API_ESPACES="refusée ($c)"; fi
+elif [ "$API_VUE" = 1 ]; then
+  nd admin.api "compte d'administration non créé"
+fi
+PHRASE="" PHRASE_G="" GRAINE="" SECOURS=() APHRASE="" APHRASE_G="" AGRAINE="" CORPS_S=""
 
 # 8. Arrêt ACPI ----------------------------------------------------------------------------------
 step "Arrêt ACPI de $VM"
@@ -611,7 +795,7 @@ TOLERES=$(sed -n 's/^cloison_tolerated_interpreters: *\[\(.*\)\]/\1/p' "$DEF" | 
 echo "   interpréteurs interdits ($DEF) : $INTERP ; tolérés : ${TOLERES:-aucun}"
 sleep 3
 {
-  printf 'INTERP=%s\nTOLERES=%s\nHOTE=%s\nIID=%s\nCOMPTE=%s\n' "'$INTERP'" "'$TOLERES'" "'$HOTE'" "'$IID'" "'$COMPTE'"
+  printf 'INTERP=%s\nTOLERES=%s\nHOTE=%s\nIID=%s\nCOMPTE=%s\nADMIN=%s\n' "'$INTERP'" "'$TOLERES'" "'$HOTE'" "'$IID'" "'$COMPTE'" "'$ADMIN'"
   cat <<'EOF'
 # Exécuté par root sur la VM d'outillage. Lignes « R|contrôle|état|détail » et « V|clé|valeur ».
 set -u
@@ -717,8 +901,31 @@ fi
 M=var/db/cloison-console/initialized
 [ ! -e "$F/$M" ] && [ -s "$R/$M" ] && r compte.marqueur réussi "/$M absent de l'export, posé par le parcours" ||
   r compte.marqueur échoué "/$M : export $([ -e "$F/$M" ] && echo oui || echo non), instance $([ -s "$R/$M" ] && echo oui || echo non)"
-# Interface web : installée si cloison-apid reçoit -web (rôle api du dépôt build).
-grep -Eq -- '-web[ =]' "$R/usr/local/etc/rc.d/cloison_apid" 2>/dev/null && v web.installee oui || v web.installee non
+# Compte d'administration (cloisonos#23) : membre de cloison-admin et de son groupe seulement,
+# sans shell ; absent de l'export.
+if [ -n "$ADMIN" ]; then
+  p=$(grep "^$ADMIN:" "$R/etc/passwd" || true)
+  if [ -z "$p" ]; then r admin.groupes échoué "compte $ADMIN absent de la copie"
+  else
+    gid=$(echo "$p" | cut -d: -f4) bad="" in=""
+    for l in $(cut -d: -f1,3,4 "$R/etc/group"); do
+      g=${l%%:*} rest=${l#*:} ggid=${rest%%:*} mem=${rest#*:}
+      if echo "$mem" | tr ',' '\n' | grep -qx "$ADMIN" || [ "$ggid" = "$gid" ]; then
+        case "$g" in cloison-admin) in=1 ;; "$ADMIN") ;; *) bad="$bad $g" ;; esac
+      fi
+    done
+    sh=$(echo "$p" | cut -d: -f7)
+    [ -n "$in" ] && [ -z "$bad" ] && [ "$sh" = /usr/sbin/nologin ] &&
+      r admin.groupes réussi "$ADMIN : cloison-admin et son groupe seulement, shell $sh" ||
+      r admin.groupes échoué "$ADMIN : cloison-admin ${in:+oui}${in:-non}, autres :${bad:- aucun}, shell $sh"
+  fi
+  grep -q "^$ADMIN:" "$F/etc/passwd" && r admin.export échoué "$ADMIN dans l'export" ||
+    r admin.export réussi "aucun compte d'administration dans l'export"
+fi
+# Phrase avec ses espaces d'origine (helpers#16) : module PAM dans les piles login et cloison-api.
+m=$(find "$R/usr/local/lib" "$R/usr/lib" -name 'pam_cloison_passphrase.so*' 2>/dev/null | head -1)
+[ -n "$m" ] && grep -qs pam_cloison_passphrase "$R/etc/pam.d/login" && v passphrase.login oui || v passphrase.login non
+[ -n "$m" ] && grep -qs pam_cloison_passphrase "$R/etc/pam.d/cloison-api" && v passphrase.api oui || v passphrase.api non
 v nom.defaut "$(sed -n 's/^hostname="\{0,1\}\([^"]*\)"\{0,1\}$/\1/p' "$F/etc/rc.conf" | tail -1)"
 v hostid.etiquette "$(zdb -l "/dev/$(gpart show -p "$(disque copie)" | awk '$4 == "freebsd-zfs" { print $3 }')" 2>/dev/null | awk '$1 == "hostid:" { print $2; exit }')"
 
@@ -759,14 +966,28 @@ g1=$(val guid.ref) g2=$(val guid.copie)
 if [ -n "$g1" ] && [ -n "$g2" ] && [ "$g1" != "$g2" ]; then ok gen.guid "export $g1, instance $g2 (zpool reguid)"
 else ko gen.guid "export « $g1 », instance « $g2 »"; fi
 
-# Interface web (A37) : GET / servi avant l'initialisation, si l'image l'installe.
+# Interface web (A37) : toujours embarquée dans cloison-apid depuis cloisonos#48 (plus d'option
+# -web). Jugée sur la réponse : GET / servi avant l'initialisation, en HTML, sous la CSP fermée.
 if [ -z "$WEB_AVANT" ]; then nd api.web "pas de requête"
-elif [ "$(val web.installee)" = oui ]; then
-  case "$WEB_AVANT" in "200 text/html"*) ok api.web "GET / avant le parcours : $WEB_AVANT (A37)" ;;
-    *) ko api.web "GET / avant le parcours : $WEB_AVANT, attendu 200 text/html (A37)" ;; esac
 else
-  nd api.web "interface web non installée par l'image (cloison-apid sans -web) ; GET / : $WEB_AVANT"
+  case "$WEB_AVANT" in
+    "200 text/html"*)
+      if contient "$WEB_CSP" "default-src 'none'" && ! contient "$WEB_CSP" "unsafe-(inline|eval)"; then
+        ok api.web "GET / avant le parcours : $WEB_AVANT, CSP sans unsafe-inline ni unsafe-eval (A37)"
+      else ko api.web "GET / : CSP « $WEB_CSP »"; fi ;;
+    *) ko api.web "GET / avant le parcours : $WEB_AVANT, attendu 200 text/html (A37)" ;;
+  esac
 fi
+# Phrase avec ses espaces d'origine (helpers#16) : acceptée si l'image a le module PAM.
+# espaces <contrôle> <résultat> <module oui|non> <détail>
+espaces() {
+  if [ -z "$2" ]; then nd "$1" "pas d'essai"
+  elif [ "$3" = oui ]; then
+    case "$2" in acceptée*) ok "$1" "$4 : acceptée" ;; *) ko "$1" "$4 : $2 malgré pam_cloison_passphrase" ;; esac
+  else nd "$1" "$4 : $2, image sans pam_cloison_passphrase (helpers#16)"; fi
+}
+espaces console.connexion.espaces "$CONS_ESPACES" "$(val passphrase.login)" "connexion console de $COMPTE avec les espaces"
+espaces admin.api.espaces "$API_ESPACES" "$(val passphrase.api)" "POST session de ${ADMIN:-?} avec les espaces"
 # Racine : celle que curl a épinglée doit être celle du disque et du journal de cloison-apid,
 # absente de l'export, différente de celle effacée à la construction.
 RD=$(val racine.disque) RJ=$(val racine.journal)
