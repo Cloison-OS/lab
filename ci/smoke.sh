@@ -2,7 +2,8 @@
 # SPDX-License-Identifier: BSD-2-Clause
 #
 # Test de bout en bout du banc : image FreeBSD officielle (empreinte SHA-512 vérifiée),
-# puis bin/lab image, create, start, ssh, stop, destroy. Clé SSH jetable (ECDSA P-521).
+# puis bin/lab image, create, start, ssh, attach et detach (disque à chaud en lecture seule),
+# stop, destroy. Clé SSH jetable (ECDSA P-521).
 # Usage : ci/smoke.sh (depuis la racine du dépôt ; KVM, QEMU, OVMF, xorriso, socat requis).
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -39,6 +40,7 @@ trap cleanup EXIT
 
 echo "== lab image"; bin/lab image
 echo "== lab create"; bin/lab create "$VM" 10G
+: > "vms/$VM/scsi"   # contrôleur virtio-scsi, pour lab attach
 echo "== lab start"; bin/lab start "$VM"
 
 lab_ssh() { timeout 60 bin/lab ssh "$VM" "$@" </dev/null 2>/dev/null; }
@@ -56,6 +58,15 @@ check "version" "$(lab_ssh freebsd-version -u)" "$REL"
 check "nom d'hôte" "$(lab_ssh hostname)" "$VM"
 check "utilisateur" "$(lab_ssh id -un)" "cloison"
 check "statut" "$(bin/lab list | awk -v v="$VM" '$1 == v { print $2 }')" "marche"
+
+# Disque attaché à chaud, en lecture seule : la référence FreeBSD, vue par son numéro de série.
+disque() { lab_ssh "geom disk list" | awk '$1 == "ident:" { print $2 }' | grep -cx ref || true; }
+echo "== lab attach"; bin/lab attach "$VM" "images/${IMG%.xz}" ref
+sleep 3
+check "disque attaché" "$(disque)" 1
+echo "== lab detach"; bin/lab detach "$VM" ref
+sleep 3
+check "disque retiré" "$(disque)" 0
 
 echo "== lab stop"; bin/lab stop "$VM"
 check "arrêt" "$(bin/lab list | awk -v v="$VM" '$1 == v { print $2 }')" "arrêt"

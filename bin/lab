@@ -7,6 +7,9 @@
 #   lab start <vm>            démarre la VM en arrière-plan
 #   lab console <vm>          port série (sortie : Ctrl-] )
 #   lab ssh <vm> [cmd]        SSH par l'interface mgmt (rang 1)
+#   lab attach <vm> <qcow2> [id]  disque à chaud, lecture seule (vms/<vm>/scsi requis) ; id :
+#                             identifiant QEMU et numéro de série vu par l'invité (défaut hors)
+#   lab detach <vm> [id]      le retire
 #   lab stop <vm>             arrêt ACPI propre (kill après 90 s)
 #   lab destroy <vm>          supprime la VM (le disque de référence est conservé)
 #   lab list                  VMs et état
@@ -55,8 +58,9 @@ cmd_create() {
   mkdir -p "$d"
   qemu-img create -q -f qcow2 -F qcow2 -b "$BASE" "$d/disk.qcow2" "${2:-20G}"
   cp "$OVMF_VARS" "$d/efivars.fd"
-  # port SSH libre à partir de 2222, hors des ports déjà attribués à une VM (même arrêtée)
-  local p=2222
+  # port SSH libre à partir de 2222 (LAB_PORT_MIN), hors des ports déjà attribués à une VM
+  # (même arrêtée)
+  local p=${LAB_PORT_MIN:-2222}
   while ss -Hltn "sport = :$p" | grep -q . || cat "$LAB"/vms/*/ssh.port 2>/dev/null | grep -qx "$p"; do p=$((p+1)); done
   echo "$p" > "$d/ssh.port"
   cmd_seed "$1"
@@ -71,6 +75,9 @@ cmd_start() {
   # Redirections supplémentaires vers la carte edge (WAN), facultatives : vms/<nom>/hostfwd.edge,
   # une règle QEMU par ligne (ex. udp::500-:500 pour une terminaison IKEv2 de banc).
   local e=""; [ -f "$d/hostfwd.edge" ] && e=$({ grep -v -E '^[[:space:]]*(#|$)' "$d/hostfwd.edge" || true; } | sed 's/^/,hostfwd=/' | tr -d '\n')
+  # Contrôleur virtio-scsi, facultatif (vms/<nom>/scsi) : disques attachés à chaud par lab attach,
+  # absents au démarrage (un second pool « zroot » vu au démarrage pourrait être pris pour la racine).
+  local s=""; [ -f "$d/scsi" ] && s="-device virtio-scsi-pci,id=scsi0"
   local run=(bash -c); [ -w /dev/kvm ] || run=(sudo -g kvm -u "$USER" bash -c)
   "${run[@]}" "qemu-system-x86_64 \
     -name '$1' -machine q35,accel=kvm -cpu host -smp ${LAB_CPUS:-2} -m ${LAB_MEM:-4096} \
@@ -78,6 +85,7 @@ cmd_start() {
     -drive if=pflash,format=raw,file='$d/efivars.fd' \
     -drive if=virtio,format=qcow2,file='$d/disk.qcow2',discard=unmap \
     -drive if=virtio,format=raw,media=cdrom,readonly=on,file='$d/seed.iso' \
+    $s \
     -netdev user,id=edge,net=10.0.2.0/24$e -device virtio-net-pci,netdev=edge \
     -netdev user,id=mgmt,net=10.0.3.0/24,hostfwd=tcp:127.0.0.1:$p-:22,hostfwd=tcp:127.0.0.1:$h-:443 -device virtio-net-pci,netdev=mgmt \
     -object rng-random,id=rng0,filename=/dev/urandom -device virtio-rng-pci,rng=rng0 \
@@ -101,6 +109,26 @@ cmd_ssh() {
     -o StrictHostKeyChecking=accept-new -o IdentitiesOnly=yes cloison@127.0.0.1 "$@"
 }
 
+monitor() { echo "$2" | socat -t 5 - "UNIX-CONNECT:$(vmdir "$1")/monitor.sock" | tr -d '\r' | grep -v -e '^QEMU' -e '^(qemu)' || true; }
+
+cmd_attach() {
+  local d; d=$(vmdir "$1"); running "$1" || die "VM arrêtée"
+  [ -f "$d/scsi" ] || die "$1 sans contrôleur virtio-scsi (créer $d/scsi avant lab start)"
+  local f; f=$(readlink -f "${2:-}"); [ -f "$f" ] || die "disque absent : ${2:-}"
+  case "$f" in *,*|*[[:space:]]*) die "chemin de disque refusé : $f" ;; esac
+  local id=${3:-hors}; echo "$id" | grep -Eqx '[a-z][a-z0-9]{0,15}' || die "identifiant refusé : $id"
+  # Lecture seule côté QEMU : l'invité ne peut rien écrire dans le fichier.
+  local out; out=$(monitor "$1" "drive_add 0 if=none,id=$id,format=qcow2,readonly=on,file=$f"
+    monitor "$1" "device_add scsi-hd,drive=$id,id=$id,serial=$id,bus=scsi0.0")
+  [ "$(echo "$out" | grep -cv -e '^OK$' -e '^$')" = 0 ] || die "attache refusée : $out"
+  echo "disque $f attaché à $1 en lecture seule ($id)"
+}
+
+cmd_detach() {
+  running "$1" || die "VM arrêtée"
+  monitor "$1" "device_del ${2:-hors}"
+}
+
 cmd_stop() {
   local d; d=$(vmdir "$1"); running "$1" || { echo "déjà arrêtée"; return; }
   echo system_powerdown | socat - "UNIX-CONNECT:$d/monitor.sock" >/dev/null
@@ -122,6 +150,6 @@ cmd_list() {
 
 c=${1:-}; shift || true
 case "$c" in
-  image|create|seed|start|console|ssh|stop|destroy|list) "cmd_$c" "$@" ;;
-  *) sed -n '2,13p' "$0"; exit 2 ;;
+  image|create|seed|start|console|ssh|attach|detach|stop|destroy|list) "cmd_$c" "$@" ;;
+  *) sed -n '2,16p' "$0"; exit 2 ;;
 esac

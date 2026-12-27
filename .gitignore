@@ -2,3 +2,5 @@
 /vms
 # Images construites et exportées (bin/build-image), jamais versionnées ni publiées d'ici.
 /exports
+# Rapports de bin/essai-image (consoles série, chaîne présentée), jamais versionnés.
+/essais

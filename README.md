@@ -9,6 +9,7 @@ bin/lab start flex0
 bin/lab console flex0    # port série, Ctrl-] pour quitter
 bin/lab ssh flex0        # utilisateur cloison, clé ~/.ssh/cloisonos_lab_ecdsa521 (compte de service ECDSA P-521, ADR-0027)
 curl -k https://127.0.0.1:8443/v0/status   # API par le relais L4 (port SSH + 6221 → 443 de l'invité)
+bin/lab attach <vm> <qcow2> [id]   # disque à chaud, en lecture seule (vms/<vm>/scsi), retiré par lab detach
 bin/lab stop flex0
 ```
 
@@ -45,11 +46,39 @@ Rien de propre à `img0` ne part dans l'image : le détail est dans le README An
 - **Dernier arrêt** : l'écriture de la graine d'entropie et l'enregistrement d'arrêt de `utx` sont coupés pour cet arrêt seulement, puis rétablis au premier démarrage (`cloison_firstboot`). syslogd et cron sont arrêtés avant.
 - **Blocs libres** : avant l'arrêt, swap et espace libre du pool mis à zéro (`dd`, fichier de zéros jusqu'à saturation du pool, `zpool initialize` à la valeur 0), puis rendus au disque (`trim`, `zpool trim -w`). Le TRIM seul, puis `zpool initialize` seul, laissaient des restes : QEMU ne libère que des clusters qcow2 entiers, et `zpool initialize` saute des plages libres. `bin/lab` passe `discard=unmap` au disque virtio : les blocs libérés quittent le qcow2 et l'export ne les emporte pas.
 - **Entropie sur le banc** : `bin/lab` fournit virtio-rng (`/dev/urandom` de l'hôte) et `-cpu host` (RDRAND/RDSEED), OVMF la graine UEFI. Ailleurs, la qualité de l'amorçage du premier démarrage dépend de ce que l'hyperviseur expose.
-- Essayer une instance : copier le qcow2 exporté sur le disque d'une VM jetable (`lab create`, puis remplacer `vms/<vm>/disk.qcow2`). Sans SSH ni compte dans l'image, elle se pilote par la console série, et par `runcmd` du seed (Flex : sortie dans `/var/log/cloison-init-output.log`).
+- Essayer une instance : `bin/essai-image` (voir « Essai d'une image exportée » ci-dessous). Sans SSH ni compte dans l'image, elle se pilote par la console série, et par `runcmd` du seed (Flex : sortie dans `/var/log/cloison-init-output.log`).
 - **Rien n'est signé ni publié par le banc.** La signature est faite hors ligne par le porteur, avec sa clé : `sh scripts/sign-image.sh exports/CloisonOS-Flex-<version> <certificat.crt> <clé.key>` depuis le dépôt `build` (voir son README).
+
+## Essai d'une image exportée (lab#10)
+
+Essai J0 d'une copie neuve, piloté de l'extérieur (console série, API), sans SSH :
+
+```sh
+bin/essai-image exports/CloisonOS-Flex-<version>      # ou le chemin du qcow2
+bin/essai-image --exiger-signature --garder-vm exports/CloisonOS-Flex-<version>
+```
+
+1. **Intégrité** : `SHA256SUMS` vérifié ; `SHA256SUMS.p7s` vérifiée si elle est là, avec le certificat épinglé dans le README du dépôt `build` (sinon « image NON SIGNÉE », non bloquant sans `--exiger-signature`). L'export n'est jamais modifié : la VM tourne sur une copie, l'examen l'attache en lecture seule, son empreinte est revérifiée à la fin.
+2. **Premier démarrage** : VM `essai` sur la copie, seed NoCloud propre à l'essai (`instance-id` et nom d'hôte tirés au hasard, `write_files` et `runcmd` témoins, `ssh_pwauth` refusé à dessein). Invite de la console, écran final, nom d'hôte, refus de cloison-init sur la console.
+3. **Compte initial à la console** : en attente de cloisonos#17. Le parcours est écrit (`compte_initial`, invites attendues et réponses envoyées sur la console série, TOTP calculé par `totp`) ; ses invites sont des variables `PC_*` en tête du script, vides tant que le texte n'est pas livré. L'étape est alors « non disponible », jamais comptée comme réussie.
+4. **Aucun SSH** : aucune bannière sur le 22 de mgmt redirigé par QEMU ; la même sonde voit celle de la VM d'outillage (témoin).
+5. **API à travers le relais** : chaîne présentée (feuille, intermédiaire, racine), racine auto-signée retenue ; `curl --cacert` sur cette seule racine, nom vérifié (adresse de mgmt et nom d'hôte, par `--connect-to`) ; 401 sans session (`status`, `whoami`, `automatic`), 405 et `Allow`, 404, 401 indistinct en 1,5 s au moins sur `POST session`, en-têtes de sécurité ; refus attendus : autre racine, nom absent du certificat, TLS 1.2. Préfixe des routes en un seul endroit (`API_PREFIX`, `/api/v0` avec cloisonos#46).
+6. **Examen hors ligne**, après l'arrêt ACPI : la copie et l'export sont attachés à chaud, en lecture seule (`lab attach`), à une VM d'outillage `essai-outil` (image FreeBSD officielle, avec SSH et une clé jetable), puis leurs pools importés en lecture seule sous un nom temporaire.
+   - **Racine épinglée** = `root.crt` du disque = empreinte journalisée par cloison-apid ; absente de l'export, différente de celle effacée à la construction (journal de construction).
+   - **Aucun interpréteur** : liste du contrôle bloquant de `finalize`, lue dans le dépôt `build` (`cloison_forbidden_interpreters`), appliquée aux paquets, aux noms de tous les fichiers de la copie (même motif que `finalize`) et à la ligne `#!` de tout exécutable.
+   - **Aucun SSH** : ni `sshd`, ni client, ni clé, ni `sshd_enable`.
+   - **Généralisation** : hostid et machine-id absents de l'export, tirés au premier démarrage ; GUID du pool différent de celui de l'export ; sentinelle `/firstboot` consommée ; aucun compte `cloison`, règle doas ni fichier à un uid sans compte.
+   - **cloison-init** : `state.json` (instance de l'essai, `result: ok`), nom d'hôte, `write_files` et `runcmd`, journal (`auth.log`) sans autre refus que celui attendu ; origine `10.0.3.2` vue par cloison-authd (en-tête PROXY v2 du relais).
+7. **Rapport** dans `essais/<image>-<horodatage>/` (non versionné) : `rapport.txt` (réussi, échoué, non disponible), `journal.txt`, consoles série des deux VM, `chaine.pem` et `racine.pem`. Code de sortie 1 si un contrôle échoue. Les VM sont supprimées à la fin (`--garder-vm` pour les garder).
+
+- **Pourquoi l'examen hors ligne** plutôt qu'un rapport écrit par l'instance (`runcmd`) : l'instance ne se juge pas elle-même, rien n'est ajouté à l'image essayée, le contrôle vaut aussi pour Locked (sans `runcmd`), et il couvre ce qui ne se voit pas d'un shell restreint (fichiers à un uid sans compte, GUID du pool, export d'origine).
+- **Lecture seule** : garantie par QEMU (`readonly=on`) ; l'import ZFS force (`-f`) parce qu'un pool racine n'est jamais exporté, sans rien écrire.
+- Les disques sont attachés à chaud par le contrôleur virtio-scsi (`vms/<vm>/scsi`) : présents au démarrage, un second pool `zroot` pourrait être pris pour la racine de la VM d'outillage.
+- VM `essai` et `essai-outil`, ports à partir de 2322 (`LAB_PORT_MIN`) pour ne pas croiser ceux du banc. Durée : environ 6 min, surtout la préparation de la VM d'outillage (paquets).
+- **Hors CI** : l'image n'existe que sur le banc (construite par `bin/build-image`, ni publiée ni en cache) ; la CI vérifie le script (`shellcheck`) et la fonction TOTP (vecteurs de la RFC 6238).
 
 ## Contrôles
 
-La CI lance `shellcheck` sur les scripts (`bin/lab`, `bin/build-image`, `ci/smoke.sh`), puis `ci/smoke.sh`, qui exerce le banc de bout en bout :
+La CI lance `shellcheck` sur les scripts (`bin/lab`, `bin/build-image`, `bin/essai-image`, `ci/smoke.sh`), contrôle la fonction TOTP de `bin/essai-image` (`--totp-rfc6238`), puis `ci/smoke.sh`, qui exerce le banc de bout en bout :
 image FreeBSD officielle (empreinte SHA-512 vérifiée), `lab image`, `create`, `start`, connexion SSH
 (version, nom d'hôte, utilisateur), `stop`, `destroy`. Le test se lance aussi en local depuis la racine.
