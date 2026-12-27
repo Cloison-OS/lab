@@ -10,6 +10,10 @@
 #   lab attach <vm> <qcow2> [id]  disque à chaud, lecture seule (vms/<vm>/scsi requis) ; id :
 #                             identifiant QEMU et numéro de série vu par l'invité (défaut hors)
 #   lab detach <vm> [id]      le retire
+#   lab screen <vm> <png>     capture de la console vidéo (vms/<vm>/video requis), en PNG
+#   lab key <vm> <touche>...  touches envoyées au clavier de la VM (noms QEMU : ret, r,
+#                             ctrl-c, alt-f2…)
+#   lab type <vm> <texte>     texte tapé au clavier (minuscules, chiffres, espace), puis Entrée
 #   lab stop <vm>             arrêt ACPI propre (kill après 90 s)
 #   lab destroy <vm>          supprime la VM (le disque de référence est conservé)
 #   lab list                  VMs et état
@@ -78,6 +82,17 @@ cmd_start() {
   # Contrôleur virtio-scsi, facultatif (vms/<nom>/scsi) : disques attachés à chaud par lab attach,
   # absents au démarrage (un second pool « zroot » vu au démarrage pourrait être pris pour la racine).
   local s=""; [ -f "$d/scsi" ] && s="-device virtio-scsi-pci,id=scsi0"
+  # Console vidéo, facultative (vms/<nom>/video) : carte VGA sans fenêtre, vue par lab screen
+  # (screendump du moniteur) et pilotée par lab key et lab type. Adresse PCI fixe 0x0f, hors des
+  # adresses automatiques (1 et suivantes) : celles des autres cartes, et donc les entrées de
+  # démarrage UEFI, ne bougent pas. Le fichier peut donner une résolution préférée (ex. 1024x768),
+  # annoncée par EDID.
+  local v="-vga none"
+  if [ -f "$d/video" ]; then
+    local res; res=$(grep -Eo '^[0-9]{3,4}x[0-9]{3,4}' "$d/video" || true)
+    v="-vga none -device VGA,bus=pcie.0,addr=0x0f"
+    [ -n "$res" ] && v="$v,edid=on,xres=${res%x*},yres=${res#*x}"
+  fi
   local run=(bash -c); [ -w /dev/kvm ] || run=(sudo -g kvm -u "$USER" bash -c)
   "${run[@]}" "qemu-system-x86_64 \
     -name '$1' -machine q35,accel=kvm -cpu host -smp ${LAB_CPUS:-2} -m ${LAB_MEM:-4096} \
@@ -89,7 +104,7 @@ cmd_start() {
     -netdev user,id=edge,net=10.0.2.0/24$e -device virtio-net-pci,netdev=edge \
     -netdev user,id=mgmt,net=10.0.3.0/24,hostfwd=tcp:127.0.0.1:$p-:22,hostfwd=tcp:127.0.0.1:$h-:443 -device virtio-net-pci,netdev=mgmt \
     -object rng-random,id=rng0,filename=/dev/urandom -device virtio-rng-pci,rng=rng0 \
-    -display none -vga none \
+    -display none $v \
     -chardev socket,id=ser0,path='$d/serial.sock',server=on,wait=off,logfile='$d/serial.log',logappend=on \
     -serial chardev:ser0 \
     -monitor unix:'$d/monitor.sock',server,nowait \
@@ -129,6 +144,36 @@ cmd_detach() {
   monitor "$1" "device_del ${2:-hors}"
 }
 
+cmd_screen() {
+  local d; d=$(vmdir "$1"); running "$1" || die "VM arrêtée"
+  [ -f "$d/video" ] || die "$1 sans console vidéo (créer $d/video avant lab start)"
+  local f; f=$(readlink -f "$(dirname "${2:?fichier PNG manquant}")")/$(basename "$2")
+  case "$f" in *.png) ;; *) die "fichier PNG attendu : $2" ;; esac
+  case "$f" in *,*|*[[:space:]]*|*\"*) die "chemin refusé : $f" ;; esac
+  local out; out=$(monitor "$1" "screendump $f -f png")
+  [ -s "$f" ] || die "capture refusée : $out"
+  echo "console vidéo de $1 : $f"
+}
+
+cmd_key() {
+  local vm=$1; shift; running "$vm" || die "VM arrêtée"
+  local k
+  for k in "$@"; do
+    echo "$k" | grep -Eqx '[a-z0-9_-]{1,32}' || die "touche refusée : $k"
+    monitor "$vm" "sendkey $k"
+    sleep 0.05
+  done
+}
+
+cmd_type() {
+  local vm=$1; shift; local t="$*" keys=() i c
+  echo "$t" | grep -Eqx '[a-z0-9 ]*' || die "texte refusé (minuscules, chiffres, espace) : $t"
+  for ((i = 0; i < ${#t}; i++)); do
+    c=${t:i:1}; [ "$c" = " " ] && c=spc; keys+=("$c")
+  done
+  cmd_key "$vm" "${keys[@]}" ret
+}
+
 cmd_stop() {
   local d; d=$(vmdir "$1"); running "$1" || { echo "déjà arrêtée"; return; }
   echo system_powerdown | socat - "UNIX-CONNECT:$d/monitor.sock" >/dev/null
@@ -150,6 +195,6 @@ cmd_list() {
 
 c=${1:-}; shift || true
 case "$c" in
-  image|create|seed|start|console|ssh|attach|detach|stop|destroy|list) "cmd_$c" "$@" ;;
-  *) sed -n '2,16p' "$0"; exit 2 ;;
+  image|create|seed|start|console|ssh|attach|detach|screen|key|type|stop|destroy|list) "cmd_$c" "$@" ;;
+  *) sed -n '2,20p' "$0"; exit 2 ;;
 esac

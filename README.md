@@ -10,6 +10,8 @@ bin/lab console flex0    # port série, Ctrl-] pour quitter
 bin/lab ssh flex0        # utilisateur cloison, clé ~/.ssh/cloisonos_lab_ecdsa521 (compte de service ECDSA P-521, ADR-0027)
 curl -k https://127.0.0.1:8443/v0/status   # API par le relais L4 (port SSH + 6221 → 443 de l'invité)
 bin/lab attach <vm> <qcow2> [id]   # disque à chaud, en lecture seule (vms/<vm>/scsi), retiré par lab detach
+bin/lab screen flex0 /chemin/ecran.png   # capture de la console vidéo (vms/<vm>/video)
+bin/lab key flex0 r ret                  # touches au clavier de la VM ; lab type flex0 <texte> : texte puis Entrée
 bin/lab stop flex0
 ```
 
@@ -17,6 +19,7 @@ bin/lab stop flex0
 - Le seed est généré depuis `seed/user-data.tmpl` dans `vms/<vm>/seed/` ; le modifier puis `bin/lab seed <vm>`.
 - `images/`, `vms/` et `exports/` ne sont pas versionnés.
 - `bin/lab create` attribue un port SSH libre qui n'appartient à aucune autre VM du banc, même arrêtée.
+- **Console vidéo**, facultative : sans fichier `vms/<vm>/video`, la VM n'a pas de carte graphique (`-vga none`), comme avant. Avec ce fichier (créé avant `lab start`), une carte VGA sans fenêtre (`-display none`), à l'adresse PCI fixe `00:0f.0`, hors des adresses automatiques : celles des autres cartes ne bougent pas, et les entrées de démarrage UEFI restent valables (une carte ajoutée à une adresse automatique décale les disques ; OVMF passe alors le démarrage réseau en tête). Le fichier peut donner une résolution préférée annoncée par EDID (`1024x768` : `vt` en 128 × 48). `lab screen` la capture en PNG (`screendump` du moniteur), `lab key` et `lab type` envoient des touches (`sendkey`, clavier QWERTY de QEMU). Sert à voir ce que montre la console `ttyv0` (QR code de l'enrôlement TOTP, cloisonos#17).
 
 ## Construction de l'image Flex (lab#9)
 
