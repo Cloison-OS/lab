@@ -27,7 +27,7 @@ jobs:
       - name: shellcheck
         run: shellcheck bin/lab bin/build-image bin/essai-image ci/smoke.sh
 
-      # Fonction TOTP de l'essai d'image (parcours de cloisonos#17) : vecteurs de la RFC 6238.
+      # Fonction TOTP de l'essai d'image (parcours de cloisonos#17) : vecteurs de la RFC 6238, SHA-1 et SHA-256.
       - name: essai-image, TOTP
         run: bin/essai-image --totp-rfc6238
 

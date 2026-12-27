@@ -62,26 +62,49 @@ Essai J0 d'une copie neuve, piloté de l'extérieur (console série, API), sans 
 ```sh
 bin/essai-image exports/CloisonOS-Flex-<version>      # ou le chemin du qcow2
 bin/essai-image --exiger-signature --garder-vm exports/CloisonOS-Flex-<version>
+bin/essai-image --rapports ~/cloisonos/lab/essais exports/…   # rapport hors du banc courant (worktree)
 ```
 
 1. **Intégrité** : `SHA256SUMS` vérifié ; `SHA256SUMS.p7s` vérifiée si elle est là, avec le certificat épinglé dans le README du dépôt `build` (sinon « image NON SIGNÉE », non bloquant sans `--exiger-signature`). L'export n'est jamais modifié : la VM tourne sur une copie, l'examen l'attache en lecture seule, son empreinte est revérifiée à la fin.
-2. **Premier démarrage** : VM `essai` sur la copie, seed NoCloud propre à l'essai (`instance-id` et nom d'hôte tirés au hasard, `write_files` et `runcmd` témoins, `ssh_pwauth` refusé à dessein). Invite de la console, écran final, nom d'hôte, refus de cloison-init sur la console.
-3. **Compte initial à la console** : en attente de cloisonos#17. Le parcours est écrit (`compte_initial`, invites attendues et réponses envoyées sur la console série, TOTP calculé par `totp`) ; ses invites sont des variables `PC_*` en tête du script, vides tant que le texte n'est pas livré. L'étape est alors « non disponible », jamais comptée comme réussie.
-4. **Aucun SSH** : aucune bannière sur le 22 de mgmt redirigé par QEMU ; la même sonde voit celle de la VM d'outillage (témoin).
-5. **API à travers le relais** : chaîne présentée (feuille, intermédiaire, racine), racine auto-signée retenue ; `curl --cacert` sur cette seule racine, nom vérifié (adresse de mgmt et nom d'hôte, par `--connect-to`) ; 401 sans session (`status`, `whoami`, `automatic`), 405 et `Allow`, 404, 401 indistinct en 1,5 s au moins sur `POST session`, en-têtes de sécurité ; refus attendus : autre racine, nom absent du certificat, TLS 1.2. Préfixe des routes en un seul endroit (`API_PREFIX`, `/api/v0` avec cloisonos#46).
-6. **Examen hors ligne**, après l'arrêt ACPI : la copie et l'export sont attachés à chaud, en lecture seule (`lab attach`), à une VM d'outillage `essai-outil` (image FreeBSD officielle, avec SSH et une clé jetable), puis leurs pools importés en lecture seule sous un nom temporaire.
+2. **Premier démarrage** : VM `essai` sur la copie, seed NoCloud propre à l'essai (`instance-id` et nom d'hôte tirés au hasard, `write_files` et `runcmd` témoins, `ssh_pwauth` refusé à dessein). Écran final (nom d'hôte du seed, adresse de mgmt), refus de cloison-init sur la console, puis **accueil du parcours** : l'appliance neuve n'est pas initialisée, cloison-console remplace getty (une invite `login:` d'emblée est un échec).
+3. **Aucun SSH** : aucune bannière sur le 22 de mgmt redirigé par QEMU ; la même sonde voit celle de la VM d'outillage (témoin).
+4. **API avant le parcours**, à travers le relais : chaîne présentée (feuille, intermédiaire, racine), racine auto-signée retenue, `curl --cacert` sur cette seule racine, nom vérifié. **API fermée** : `GET status` et `POST session` reçoivent `503 not_initialized`, corps JSON, `Retry-After`. **Interface web** (A37) : `GET /` doit être servi (200, HTML) même avant l'initialisation, si l'image l'installe (`cloison-apid -web`, vu à l'examen hors ligne) ; sinon « non disponible ».
+5. **Compte initial à la console** (cloisonos#17, B29), piloté par les invites du tableau « Pilotage par un automate » du README du dépôt `cloisonos` (variables `PC_*` en tête du script) :
+
+   | Invite attendue | Réponse de l'essai |
+   |---|---|
+   | `Entrée pour commencer.` | Entrée |
+   | `  Phrase de passe : xxxxx xxxxx xxxxx xxxxx xxxxx xxxxx` | relevée, forme contrôlée (6 × 5 lettres de `bcdefghjknprstuvx`) |
+   | `Saisissez-la pour confirmer` | la phrase, sans espaces |
+   | `Entrée pour afficher le QR code.` | Entrée |
+   | `QR code : scanner, puis Entrée (base32 ensuite)` | Entrée |
+   | `  Secret      : <base32>`, `Algorithme  : SHA256, 6 chiffres, 30 s` | graine relevée |
+   | `Premier code pour activer : ` | TOTP calculé depuis la graine (`totp`, HMAC-SHA-256) |
+   | `   1.  xxxx xxxx xxxx xxxx` … `  10.` | 10 codes de secours relevés, forme contrôlée |
+   | `Entrée une fois les codes conservés hors ligne.` | Entrée |
+   | `Étape 4/4 : appliance initialisée, API ouverte.` | empreinte affichée = racine présentée par l'API |
+   | `Entrée pour revenir à l'invite de connexion.` | Entrée |
+   | `login: ` (bannière `(<nom d'hôte>) (ttyu0)`) | `cloisonos`, puis la phrase à `Password:` |
+   | `TOTP code (numeric keypad) or recovery code: ` | TOTP d'une période suivante (anti-rejeu) |
+   | `Choix : ` | `1` (État : initialisée, compte initial, socket de l'API), puis `q` |
+
+   Puis deux connexions avec le même **code de secours** : accepté la première fois (`Recovery code accepted; 9 left.`), refusé la seconde (`Login incorrect`). La sortie de la console contient des effacements d'écran et les couleurs du QR code : elle est lue débarrassée de ses séquences d'échappement, et chaque valeur n'est relevée qu'une fois la ligne suivante affichée. Les saisies partent un caractère toutes les 20 ms : envoyée d'un bloc, une saisie de plus d'une quinzaine d'octets perd des caractères sur le port série de l'invité, fin de ligne comprise (la phrase de passe en compte 30). Les invites de connexion et du menu sont attendues en début de ligne : syslogd écrit les alertes sur la console, parfois à leur suite.
+6. **API ouverte** : 401 sans session (`status`, `whoami`, `automatic`), 405 et `Allow`, 404, 401 indistinct en 1,5 s au moins sur `POST session`, en-têtes de sécurité ; refus attendus : autre racine, nom absent du certificat, TLS 1.2. **Compte initial refusé à l'API** (ADR-0018) : `POST session` avec ses identifiants valables (TOTP d'une période encore jamais servie) → 401, aucun jeton. Préfixe des routes en un seul endroit (`API_PREFIX`, `/api/v0` avec cloisonos#46).
+7. **Examen hors ligne**, après l'arrêt ACPI : la copie et l'export sont attachés à chaud, en lecture seule (`lab attach`), à une VM d'outillage `essai-outil` (image FreeBSD officielle, avec SSH et une clé jetable), puis leurs pools importés en lecture seule sous un nom temporaire.
    - **Racine épinglée** = `root.crt` du disque = empreinte journalisée par cloison-apid ; absente de l'export, différente de celle effacée à la construction (journal de construction).
    - **Aucun interpréteur** : liste du contrôle bloquant de `finalize`, lue dans le dépôt `build` (`cloison_forbidden_interpreters`), appliquée aux paquets, aux noms de tous les fichiers de la copie (même motif que `finalize`) et à la ligne `#!` de tout exécutable.
    - **Aucun SSH** : ni `sshd`, ni client, ni clé, ni `sshd_enable`.
    - **Généralisation** : hostid et machine-id absents de l'export, tirés au premier démarrage ; GUID du pool différent de celui de l'export ; sentinelle `/firstboot` consommée ; aucun compte `cloison`, règle doas ni fichier à un uid sans compte.
+   - **Compte initial** : ni dans `wheel`, ni dans `cloison-admin`, ni dans `operator` (groupe principal compris) ; marqueur `/var/db/cloison-console/initialized` absent de l'export, posé par le parcours.
    - **cloison-init** : `state.json` (instance de l'essai, `result: ok`), nom d'hôte, `write_files` et `runcmd`, journal (`auth.log`) sans autre refus que celui attendu ; origine `10.0.3.2` vue par cloison-authd (en-tête PROXY v2 du relais).
-7. **Rapport** dans `essais/<image>-<horodatage>/` (non versionné) : `rapport.txt` (réussi, échoué, non disponible), `journal.txt`, consoles série des deux VM, `chaine.pem` et `racine.pem`. Code de sortie 1 si un contrôle échoue. Les VM sont supprimées à la fin (`--garder-vm` pour les garder).
+8. **Rapport** dans `essais/<image>-<horodatage>/` (non versionné ; `--rapports <rép.>` ou `ESSAI_RAPPORTS` pour un autre répertoire) : `rapport.txt` (réussi, échoué, non disponible), `journal.txt`, consoles série des deux VM, `chaine.pem` et `racine.pem`. Code de sortie 1 si un contrôle échoue. Les VM sont supprimées à la fin (`--garder-vm` pour les garder).
 
+- **Secrets du compte initial** (phrase de passe, graine TOTP, codes de secours) : relevés **en mémoire seulement**, jamais écrits sur disque, dans le journal ni dans le rapport (saisies notées « (secret) »). La console série conservée dans le rapport en est expurgée : toute ligne qui en contient un, et le QR code (il encode la graine), sont remplacés par une note ; le fichier intermédiaire (umask 077) et la console de QEMU (`vms/essai/serial.log`) sont effacés par `shred`. Avec `--garder-vm`, cette dernière reste en place, secrets compris (avertissement en fin d'essai). La graine passe en argument d'`openssl` le temps du calcul d'un code (instance jetable).
 - **Pourquoi l'examen hors ligne** plutôt qu'un rapport écrit par l'instance (`runcmd`) : l'instance ne se juge pas elle-même, rien n'est ajouté à l'image essayée, le contrôle vaut aussi pour Locked (sans `runcmd`), et il couvre ce qui ne se voit pas d'un shell restreint (fichiers à un uid sans compte, GUID du pool, export d'origine).
 - **Lecture seule** : garantie par QEMU (`readonly=on`) ; l'import ZFS force (`-f`) parce qu'un pool racine n'est jamais exporté, sans rien écrire.
 - Les disques sont attachés à chaud par le contrôleur virtio-scsi (`vms/<vm>/scsi`) : présents au démarrage, un second pool `zroot` pourrait être pris pour la racine de la VM d'outillage.
-- VM `essai` et `essai-outil`, ports à partir de 2322 (`LAB_PORT_MIN`) pour ne pas croiser ceux du banc. Durée : environ 6 min, surtout la préparation de la VM d'outillage (paquets).
-- **Hors CI** : l'image n'existe que sur le banc (construite par `bin/build-image`, ni publiée ni en cache) ; la CI vérifie le script (`shellcheck`) et la fonction TOTP (vecteurs de la RFC 6238).
+- VM `essai` et `essai-outil`, ports à partir de 2322 (`LAB_PORT_MIN`) pour ne pas croiser ceux du banc. Durée : environ 4 min, surtout la préparation de la VM d'outillage (paquets) ; le parcours en prend une, dont les attentes de période TOTP (anti-rejeu).
+- **Hors CI** : l'image n'existe que sur le banc (construite par `bin/build-image`, ni publiée ni en cache) ; la CI vérifie le script (`shellcheck`) et la fonction TOTP (vecteurs de la RFC 6238, SHA-1 et SHA-256).
 
 ## Contrôles
 
