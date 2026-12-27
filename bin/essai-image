@@ -57,7 +57,9 @@ export LAB_PORT_MIN=${LAB_PORT_MIN:-2322}
 
 # Préfixe des routes de l'API, en un seul endroit (A32.6, cloisonos#46).
 API_PREFIX=/api/v0
-# Plafond absolu des corps de requête du service web (A32.20, 2 Mio) : un octet de plus → 413.
+# Tailles des corps (A32.20) : 64 Kio sans en-tête de groupe, plafond absolu de 2 Mio avec ;
+# un octet de plus → 413.
+LIMITE_OBJET=$((64 * 1024))
 PLAFOND=$((2 * 1024 * 1024))
 
 # Parcours du premier démarrage sur la console (cloisonos#17, B29), tel que livré : tableau
@@ -674,12 +676,21 @@ if [ "$API_VUE" = 1 ]; then
   # Révision A32 (cloisonos#46) : anciennes routes retirées sans alias, plafond absolu des corps
   # sur tout chemin, type de contenu et champs inconnus refusés, sans atteindre cloison-authd.
   eq api.ancienne "$(requete "$MGMT" GET /v0/status)" 404
+  # Sans en-tête de groupe : 64 Kio au plus sur tout chemin ; avec X-Force-Create (A32.13) :
+  # plafond absolu de 2 Mio. Contrôle avant le routage et l'authentification.
   for ch in "session POST $API_PREFIX/session" "inconnue PUT $API_PREFIX/essai-route-inconnue" "web POST /"; do
     read -r id m chemin <<< "$ch"
-    c=$(head -c $((PLAFOND + 1)) /dev/zero | tr '\0' ' ' |
+    c=$(head -c $((LIMITE_OBJET + 1)) /dev/zero | tr '\0' ' ' |
       requete "$MGMT" "$m" "$chemin" -H 'Content-Type: application/json' --data-binary @-)
+    if [ "$id" = session ]; then lim=4096; else lim=$LIMITE_OBJET; fi
+    if [ "$c" = 413 ] && probleme payload_too_large && grep -q "\"max_bytes\":$lim" "$TMP/corps"; then
+      ok "api.limite.$id" "64 Kio + 1 sans en-tête de groupe : 413 payload_too_large, max_bytes $lim"
+    else ko "api.limite.$id" "$c, $(head -c 200 "$TMP/corps")"; fi
+    c=$(head -c $((PLAFOND + 1)) /dev/zero | tr '\0' ' ' |
+      requete "$MGMT" "$m" "$chemin" -H 'Content-Type: application/json' -H 'X-Force-Create: true' --data-binary @-)
     erreur "api.plafond.$id" "$c" 413 payload_too_large
   done
+  nd api.groupe "aucune route d'opération groupée dans l'image : corps de plus de 64 Kio avec en-tête non vérifiable"
   c=$(requete "$MGMT" POST "$API_PREFIX/session" -H 'Content-Type: text/plain' --data '{}')
   erreur api.type "$c" 415 unsupported_media_type
   c=$(requete "$MGMT" POST "$API_PREFIX/session" -H 'Content-Type: application/json' \
