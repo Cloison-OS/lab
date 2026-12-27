@@ -55,8 +55,9 @@ cmd_create() {
   mkdir -p "$d"
   qemu-img create -q -f qcow2 -F qcow2 -b "$BASE" "$d/disk.qcow2" "${2:-20G}"
   cp "$OVMF_VARS" "$d/efivars.fd"
-  # port SSH libre à partir de 2222
-  local p=2222; while ss -Hltn "sport = :$p" | grep -q .; do p=$((p+1)); done
+  # port SSH libre à partir de 2222, hors des ports déjà attribués à une VM (même arrêtée)
+  local p=2222
+  while ss -Hltn "sport = :$p" | grep -q . || cat "$LAB"/vms/*/ssh.port 2>/dev/null | grep -qx "$p"; do p=$((p+1)); done
   echo "$p" > "$d/ssh.port"
   cmd_seed "$1"
   echo "VM $1 créée (SSH 127.0.0.1:$p)"

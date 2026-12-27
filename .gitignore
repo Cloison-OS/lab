@@ -1,2 +1,4 @@
-images/
-vms/
+/images
+/vms
+# Images construites et exportées (bin/build-image), jamais versionnées ni publiées d'ici.
+/exports

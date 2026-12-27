@@ -1,0 +1,173 @@
+#!/bin/bash
+# SPDX-License-Identifier: BSD-2-Clause
+#
+# build-image : construction scriptée de l'image CloisonOS Flex de bout en bout (lab#9), puis
+# export (build#26). Une seule commande, aucune étape manuelle :
+#   1. VM neuve img0, créée depuis l'image FreeBSD officielle (bin/lab create, seed NoCloud) ;
+#   2. helpers.yml sur le builder build0 (démarré au besoin, puis remis dans son état) ;
+#   3. flex.yml sur img0, inventaire de construction (build : inventories/image) :
+#      finalize retire SSH en dernier, contrôles bloquants compris ;
+#   4. arrêt de img0 par ACPI (bin/lab stop), sans SSH ;
+#   5. export (build : scripts/export-image.sh) : qcow2 compressé aplati, vhdx en option,
+#      manifeste, SHA256SUMS. La signature est faite ensuite, hors ligne, par le porteur
+#      (build : scripts/sign-image.sh). Rien n'est publié.
+# Journal de construction conservé avec l'image : exports/CloisonOS-Flex-<version>/.
+#
+# Usage : bin/build-image [--version <x.y.z[-suffixe]>] [--vhdx] [--keep-vm] [--allow-dirty]
+#   --version      défaut : 0.0.0-banc.<AAAAMMJJhhmm> (UTC), pré-version de banc
+#   --vhdx         ajoute la conversion vhdx (Hyper-V, disque dynamique)
+#   --keep-vm      garde img0 (arrêtée) après l'export ; sinon elle est supprimée. Elle est
+#                  toujours gardée en cas d'échec, pour le diagnostic.
+#   --allow-dirty  accepte des dépôts sources modifiés (marqués dans le manifeste)
+# Dépôts (défauts) : CLOISON_BUILD=~/cloisonos/github/build, CLOISON_CLOISONOS et
+# CLOISON_HELPERS comme dans l'inventaire du banc.
+set -euo pipefail
+
+LAB=$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)
+LABCMD=$LAB/bin/lab
+VM=img0          # nom fixé par l'inventaire de construction (build : inventories/image)
+BUILDER=build0
+REL=${LAB_RELEASE:-15.2-RELEASE}
+BUILD=$(readlink -f "${CLOISON_BUILD:-$HOME/cloisonos/github/build}")
+CLOISONOS=$(readlink -f "${CLOISON_CLOISONOS:-$HOME/cloisonos/github/cloisonos}")
+HELPERS=$(readlink -f "${CLOISON_HELPERS:-$HOME/cloisonos/github/helpers}")
+
+die() { echo "build-image : ÉCHEC : $*" >&2; exit 1; }
+
+VERSION="0.0.0-banc.$(date -u +%Y%m%d%H%M)" VHDX=0 KEEP=0 DIRTY=0
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --version) [ $# -ge 2 ] || die "--version sans valeur"; VERSION=$2; shift 2 ;;
+    --vhdx) VHDX=1; shift ;;
+    --keep-vm) KEEP=1; shift ;;
+    --allow-dirty) DIRTY=1; shift ;;
+    *) sed -n '16,23p' "$0"; exit 2 ;;
+  esac
+done
+echo "$VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$' || die "version invalide : $VERSION"
+
+NAME=CloisonOS-Flex-$VERSION-amd64
+OUT=$LAB/exports/CloisonOS-Flex-$VERSION
+LOG=$OUT/$NAME-build.log
+[ -e "$OUT" ] && die "existe déjà : $OUT"
+[ -e "$LAB/vms/$VM" ] && die "la VM $VM existe déjà : construction sur une VM neuve seulement (bin/lab destroy $VM)"
+[ -d "$BUILD/ansible/collections/ansible_collections/community/general" ] ||
+  die "collections absentes : cd $BUILD/ansible && ansible-galaxy collection install -r requirements.yml -p collections"
+[ -x "$BUILD/scripts/export-image.sh" ] || die "export absent : $BUILD/scripts/export-image.sh"
+for t in ansible-playbook qemu-img socat xorriso sha256sum git; do
+  command -v "$t" >/dev/null || die "outil absent : $t"
+done
+
+mkdir -p "$OUT"
+exec > >(exec tee -a "$LOG") 2>&1
+T0=$(date +%s)
+step() { echo; echo "== [$(date -u +%H:%M:%S) +$(( $(date +%s) - T0 )) s] $*"; }
+
+# Bilan en cas d'échec : la VM reste en place, avec la fin de sa console dans le journal.
+# shellcheck disable=SC2317,SC2329  # appelée par trap EXIT
+on_exit() {
+  local rc=$?
+  if [ "$rc" != 0 ]; then
+    if [ -f "$LAB/vms/$VM/serial.log" ]; then
+      echo "== Console série de $VM (fin)"; tail -c 4000 "$LAB/vms/$VM/serial.log" | tr -d '\033' || true
+    fi
+    echo "== ÉCHEC après $(( $(date +%s) - T0 )) s ; VM $VM conservée ($LABCMD list), journal : $LOG"
+  fi
+}
+trap on_exit EXIT
+
+step "Construction de $NAME"
+echo "banc : $LAB"
+echo "build : $BUILD"
+
+step "Dépôts sources"
+INFO=$OUT/.provenance
+: > "$INFO"
+for r in "lab:$LAB" "build:$BUILD" "cloisonos:$CLOISONOS" "helpers:$HELPERS"; do
+  n=${r%%:*} d=${r#*:}
+  git -C "$d" rev-parse --git-dir >/dev/null 2>&1 || die "dépôt $n absent : $d"
+  c=$(git -C "$d" rev-parse HEAD)
+  desc=$(git -C "$d" describe --always --dirty --tags)
+  # Fichiers non suivis compris : helpers.yml copie l'arborescence de travail des helpers.
+  if [ -n "$(git -C "$d" status --porcelain)" ]; then
+    [ "$DIRTY" = 1 ] || die "dépôt $n modifié ($d), voir git status ; --allow-dirty pour passer outre"
+    desc="$desc (modifications locales)"
+  fi
+  printf 'depot.%s = %s %s\n' "$n" "$c" "$desc" | tee -a "$INFO"
+done
+printf 'version = %s\n' "$VERSION" >> "$INFO"
+printf 'freebsd = %s\n' "$REL" >> "$INFO"
+# Empreinte publiée par FreeBSD de l'archive dont la référence est tirée (vérifiée par lab image).
+xz=FreeBSD-$REL-amd64-BASIC-CLOUDINIT-zfs.qcow2.xz
+sum=$(sed -n "s/^SHA512 ($xz) = \([0-9a-f]\{128\}\)\$/\1/p" "$LAB/images/CHECKSUM.SHA512" 2>/dev/null || true)
+[ -n "$sum" ] || die "empreinte officielle de $xz absente de images/CHECKSUM.SHA512"
+printf 'base.officielle = %s sha512:%s\n' "$xz" "$sum" | tee -a "$INFO"
+
+step "Builder $BUILDER"
+STARTED_BUILDER=0
+if ! "$LABCMD" list | awk -v v="$BUILDER" '$1 == v { print $2 }' | grep -qx marche; then
+  "$LABCMD" start "$BUILDER"
+  STARTED_BUILDER=1
+fi
+lab_ssh() { timeout 60 "$LABCMD" ssh "$1" "${@:2}" </dev/null 2>/dev/null; }
+wait_ssh() {
+  local vm=$1 i=0
+  until lab_ssh "$vm" "$2"; do
+    i=$((i + 1))
+    [ "$i" -lt 90 ] || die "$vm injoignable ou pas prête après 15 min ($2)"
+    sleep 10
+  done
+  echo "$vm prête après environ $((i * 10)) s"
+}
+wait_ssh "$BUILDER" true
+
+step "VM neuve $VM depuis l'image FreeBSD $REL officielle"
+"$LABCMD" create "$VM" 20G
+"$LABCMD" start "$VM"
+# nuageinit a fini : doas installé, console série inscrite dans loader.conf (runcmd du seed),
+# plus aucun processus nuageinit (le motif entre crochets ne se reconnaît pas lui-même).
+wait_ssh "$VM" "doas true && grep -q comconsole /boot/loader.conf && ! pgrep -f '[n]uageinit' >/dev/null"
+lab_ssh "$VM" "freebsd-version -ku; uname -m" | sed 's/^/   /'
+
+playbook() {
+  (cd "$BUILD/ansible" && CLOISON_LAB=$LAB CLOISON_CLOISONOS=$CLOISONOS CLOISON_HELPERS=$HELPERS \
+    CLOISON_VERSION=$VERSION ANSIBLE_NOCOLOR=1 ANSIBLE_FORCE_COLOR=0 \
+    ansible-playbook -i inventories/image/hosts.yml "$@")
+}
+
+step "helpers.yml (compilation et tests sur $BUILDER)"
+playbook playbooks/helpers.yml
+if [ "$STARTED_BUILDER" = 1 ]; then
+  step "Arrêt de $BUILDER (démarré par la construction)"; "$LABCMD" stop "$BUILDER"
+fi
+# Binaires embarqués dans l'image : empreintes dans le manifeste.
+for f in "$BUILD"/ansible/artifacts/*; do
+  [ -f "$f" ] || continue
+  case "$f" in *.tar) continue ;; esac
+  printf 'binaire.%s = %s\n' "$(basename "$f")" "$(sha256sum "$f" | cut -c1-64)" >> "$INFO"
+done
+
+step "flex.yml sur $VM (personnalisation, finalisation sans SSH)"
+playbook playbooks/flex.yml
+
+step "Arrêt ACPI de $VM, sans SSH"
+stop_out=$("$LABCMD" stop "$VM")
+echo "$stop_out"
+[ "$stop_out" = "arrêtée" ] || die "$VM ne s'est pas arrêtée proprement ($stop_out)"
+
+step "Export"
+x=(); [ "$VHDX" = 1 ] && x=(--vhdx)
+"$BUILD/scripts/export-image.sh" "${x[@]}" --info "$INFO" "$LAB/vms/$VM/disk.qcow2" "$OUT" "$NAME"
+rm -f "$INFO"
+# Console de la construction, avec le journal (hors SHA256SUMS, comme lui).
+cp "$LAB/vms/$VM/serial.log" "$OUT/$NAME-serial.log"
+
+if [ "$KEEP" = 1 ]; then
+  echo "VM $VM conservée (arrêtée)"
+else
+  step "Suppression de $VM"; "$LABCMD" destroy "$VM"
+fi
+
+step "Image construite en $(( $(date +%s) - T0 )) s : $OUT"
+ls -l "$OUT"
+echo "Signature hors ligne par le porteur : sh $BUILD/scripts/sign-image.sh $OUT <certificat.crt> <clé.key>"
