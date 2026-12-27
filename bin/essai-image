@@ -600,7 +600,8 @@ elif [ "$EFF" != "$RFP" ]; then ok racine.neuve "différente de la racine effac�
 else ko racine.neuve "racine de la construction réutilisée"; fi
 o=$(val relais.origine)
 case "$o" in *"depuis 10.0.3.2"*) ok api.relais "cloison-authd voit l'origine 10.0.3.2 (en-tête PROXY v2 du relais)" ;;
-  *) [ "$API_VUE" = 1 ] && ko api.relais "origine non journalisée ($o)" || nd api.relais "pas de requête" ;; esac
+  *) if [ "$API_VUE" = 1 ]; then ko api.relais "origine non journalisée ($o)"; else nd api.relais "pas de requête"; fi ;;
+esac
 
 # 9. Export intact ---------------------------------------------------------------------------------
 step "Export intact"
