@@ -1,0 +1,1356 @@
+#!/bin/bash
+# SPDX-License-Identifier: BSD-2-Clause
+#
+# attaque-api : jeu d'attaques typiques de l'API, à chaque livraison (lab#19, ADR-0038, révision
+# du 2026-12-27). Piloté de l'extérieur, comme bin/essai-image, contre une instance du banc :
+# neuve par défaut (VM « att » sur une copie de l'export, compte initial puis compte
+# d'administration créés à la console), ou une VM existante (--instance), par exemple celle
+# gardée par « essai-image --garder-vm ».
+#
+# Familles, jouées toujours dans cet ordre (la dernière bloque volontairement l'origine) :
+#   tls         TLS 1.3 seul, autre racine et autre nom refusés, en-tête PROXY v2 forgé,
+#               en-têtes de sécurité, CSP, no-store, type des erreurs RFC 9457
+#   chemins     405 et Allow par route, traversée de chemin et encodages doubles, anciennes
+#               routes /v0/, désignation (noms invalides ou réservés, UUID malformés)
+#   tailles     corps à la limite et au-delà (4 Kio, 64 Kio, 2 Mio, plafond), Content-Length
+#               faux, absent, négatif, en double ; morceaux ; en-têtes démesurés
+#   json        une règle d'ADR-0041 par cas (clés en double, UTF-8, octet nul, nombres,
+#               extensions, types, prototype, injections, Content-Type, données en trop)
+#   web         session par cookie et CSRF (A33) : jeton absent, vide, altéré, d'une autre
+#               session ; Authorization prioritaire ; cookie inconnu ou révoqué ; CORS
+#   robustesse  rafales, connexions neuves, connexions muettes, plafond du relais, envoi lent
+#               (slowloris), requêtes en file
+#   auth        réponses indistinctes (corps, en-têtes, délai plancher), jetons invalides,
+#               révoqués, expirés, compte initial refusé, code de secours rejoué, limites de
+#               débit par compte et par origine (429, Retry-After), requêtes simultanées
+# Après chaque famille : status et whoami d'une session témoin (l'API répond, cloison-apid n'a
+# pas perdu ses sessions). À la fin : arrêt ACPI et examen hors ligne du disque (VM d'outillage
+# « att-outil ») : aucun démon redémarré, aucun plantage, journal non falsifiable, refus audités.
+#
+# Limites de débit (ADR-0018 : 10 échecs par 5 min par origine et par compte) : toutes les
+# requêtes du banc arrivent de la même origine (10.0.3.2, passerelle QEMU). Aucune famille avant
+# « auth » n'envoie d'identifiants faux à cloison-authd : les corps de POST session qu'elles
+# envoient portent un transport invalide, refusé (400 invalid_field) avant la vérification et
+# avant le compteur. La famille auth compte ses échecs, attend la fin de la fenêtre de
+# l'origine pour isoler la limite par compte, puis attend la levée du blocage.
+#
+# Rapport dans essais/attaque-<image ou VM>-<horodatage>/ du clone principal du banc (non
+# versionné) : rapport.txt (réussi, échoué, non disponible, par famille), journal.txt, consoles
+# série expurgées. Code de sortie 1 si un cas échoue. Un cas « non disponible » n'est pas réussi :
+# règle décidée mais pas encore dans l'image (ticket cité), ou outil absent.
+#
+# Usage : bin/attaque-api [--instance <vm>] [--rapports <rép.>] [--famille <nom>]… [--outil <binaire>]
+#                         [--garder-vm] [<export | qcow2>]
+#   --instance <vm>     VM existante du banc (arrêtée ou en marche), dont la console série garde les
+#                       secrets du parcours (essai-image --garder-vm, attaque-api --garder-vm) ;
+#                       sans elle : instance neuve « att » sur une copie de l'export
+#   --rapports <rép.>   répertoire des rapports (défaut : essais/ du clone principal, ATTAQUE_RAPPORTS)
+#   --famille <nom>     famille à jouer (répétable) ; défaut : toutes
+#   --outil <binaire>   attaque-api-outil (outils/attaque-api, compilé sur build0) ; sans lui, les
+#                       cas qui en ont besoin sont « non disponibles »
+#   --garder-vm         garde les VM « att » et « att-outil » (la console série d'« att » garde alors
+#                       les secrets du parcours)
+# Banc : LAB_BANC (défaut : celui du script), par exemple le clone principal depuis un worktree.
+# Ports du banc à partir de LAB_PORT_MIN (défaut 2342 ici).
+set -euo pipefail
+# Dernier élément d'un tube dans le shell courant : « printf … | json_cas … » garde ses résultats.
+shopt -s lastpipe
+
+# Banc visé : celui du script, ou LAB_BANC (script lancé depuis un worktree, banc du clone principal).
+LAB=$(readlink -m "${LAB_BANC:-$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)}")
+LABCMD=$LAB/bin/lab
+VM=att
+OUTIL=att-outil
+export LAB_PORT_MIN=${LAB_PORT_MIN:-2342}
+
+# Préfixe des routes de l'API, en un seul endroit (A32.6, cloisonos#46).
+API_PREFIX=/api/v0
+# Tailles des corps (A32.20, ADR-0041 § 1) : session, objet, opération groupée et plafond absolu.
+T_SESSION=4096
+T_OBJET=$((64 * 1024))
+T_PLAFOND=$((2 * 1024 * 1024))
+# Délai plancher des réponses de POST session (ADR-0018), en millisecondes ; écart toléré entre
+# deux échecs de motifs différents.
+PLANCHER_MS=1500
+ECART_MS=300
+# Limites de débit (ADR-0018) : échecs admis par fenêtre, durée de la fenêtre en secondes.
+LIMITE=10
+FENETRE=300
+# Durée d'une session (A32.23 : 15 min par défaut), en secondes.
+TTL_SESSION=900
+# Relais de mgmt : connexions simultanées par origine (cloison-relayd -max-per-origin).
+RELAIS_PAR_ORIGINE=32
+# Erreurs RFC 9457 génériques, sans information propre : type about:blank (arbitrage #46) ; les
+# autres codes ont un type URI propre, terminé par le code.
+PROBLEMES_GENERIQUES='not_found method_not_allowed'
+
+# Routes de l'image (référentiel api-routes.md § 7) : « méthodes admises|chemin|session exigée ».
+# Toute PR qui ajoute ou modifie une route l'ajoute ici et ajoute ses cas (ADR-0038).
+ROUTES=(
+  "DELETE, POST|$API_PREFIX/session|non"
+  "GET, HEAD|$API_PREFIX/whoami|oui"
+  "GET, HEAD|$API_PREFIX/status|oui"
+  "GET, HEAD|$API_PREFIX/enclaves/automatic|oui"
+  "GET, HEAD|$API_PREFIX/enclaves/edge/automatic|oui"
+  "GET, HEAD|$API_PREFIX/enclaves/edge/tunnels/att/automatic|oui"
+)
+FAMILLES_TOUTES="tls chemins tailles json web robustesse auth"
+
+# Parcours de la console (cloisonos#17, cloisonos#23) : mêmes invites que bin/essai-image.
+PC_COMPTE=cloisonos
+PC_DETECTION='pour commencer\. '
+PC_CONFIRMER='Saisissez-la pour confirmer'
+PC_PHRASE='Phrase de passe : ([a-z]+( [a-z]+)*)'
+PC_INVITE_QR='pour afficher le QR code\. '
+PC_QR='\(base32 ensuite\)'
+PC_INVITE_CODE='Premier code pour activer : '
+PC_GRAINE='Secret +: ([A-Z2-7]+)'
+PC_SECOURS='^ *[0-9]+\.  ([a-z]{4} [a-z]{4} [a-z]{4} [a-z]{4})$'
+PC_FIN_SECOURS='une fois les codes conserv'
+PC_RETOUR='invite de connexion\. '
+PC_DELAI=120
+PC_INVITE_LOGIN='^login: '
+PC_INVITE_MDP='Password:'
+PC_INVITE_TOTP='or recovery code: '
+PC_REFUS='Login incorrect'
+PC_MENU='^Choix : '
+PC_REFUS_ESPACES='espaces mal plac|refuse les espaces'
+PA_COMPTE=att-admin
+PA_ENTREE="^ +2\\. Cr.+er un compte d'administration"
+PA_NOM='^Nom du compte \('
+PA_OUVERT="compte d'administration [^a-z]+([a-z][a-z0-9_-]*)[^a-z]+ ouvert\\."
+PA_RETOUR='revenir au menu\. '
+
+usage() { sed -n '/^# Usage/,/^# Ports du banc/p' "$0"; exit 2; }
+die() { echo "attaque-api : ÉCHEC : $*" >&2; exit 1; }
+
+INSTANCE="" SRC="" RAPPORTS=${ATTAQUE_RAPPORTS:-} FAMILLES="" OUTILBIN="" GARDER=0
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --instance) [ $# -ge 2 ] || usage; INSTANCE=$2; shift 2 ;;
+    --rapports) [ $# -ge 2 ] || usage; RAPPORTS=$2; shift 2 ;;
+    --famille) [ $# -ge 2 ] || usage
+      case " $FAMILLES_TOUTES " in *" $2 "*) ;; *) die "famille inconnue : $2 ($FAMILLES_TOUTES)" ;; esac
+      FAMILLES="$FAMILLES $2"; shift 2 ;;
+    --outil) [ $# -ge 2 ] || usage; OUTILBIN=$(readlink -f "$2"); shift 2 ;;
+    --garder-vm) GARDER=1; shift ;;
+    -*) usage ;;
+    *) [ -z "$SRC" ] || usage; SRC=$1; shift ;;
+  esac
+done
+[ -n "$INSTANCE" ] || [ -n "$SRC" ] || usage
+[ -n "$FAMILLES" ] || FAMILLES=$FAMILLES_TOUTES
+joue() { case " $FAMILLES " in *" $1 "*) return 0 ;; esac; return 1; }
+[ -z "$OUTILBIN" ] || [ -x "$OUTILBIN" ] || die "outil absent ou non exécutable : $OUTILBIN"
+
+for t in qemu-img socat curl openssl xorriso sha256sum ssh ssh-keygen base32 timeout shred; do
+  command -v "$t" >/dev/null || die "outil absent : $t"
+done
+
+# Rapports : par défaut dans le clone principal du banc, même lancé depuis un worktree.
+PRINCIPAL=$(git -C "$LAB" worktree list --porcelain 2>/dev/null | sed -n '1s/^worktree //p')
+[ -n "$PRINCIPAL" ] || PRINCIPAL=$LAB
+
+if [ -n "$INSTANCE" ]; then
+  [ -d "$LAB/vms/$INSTANCE" ] || die "VM inconnue : $INSTANCE"
+  [ -f "$LAB/vms/$INSTANCE/serial.log" ] || die "console série de $INSTANCE absente"
+  VM=$INSTANCE NAME=$INSTANCE
+  [ "$INSTANCE" != "$OUTIL" ] || die "$OUTIL est la VM d'outillage"
+else
+  if [ -d "$SRC" ]; then
+    EXP=$(cd "$SRC" && pwd -P)
+    QCOW=$(find "$EXP" -maxdepth 1 -name '*.qcow2' | head -2)
+    [ "$(printf '%s\n' "$QCOW" | grep -c .)" = 1 ] || die "un seul qcow2 attendu dans $EXP"
+  else
+    [ -f "$SRC" ] || die "export absent : $SRC"
+    QCOW=$(readlink -f "$SRC"); EXP=$(dirname "$QCOW")
+  fi
+  NAME=$(basename "$QCOW" .qcow2)
+  [ -f "$EXP/SHA256SUMS" ] || die "SHA256SUMS absent de $EXP"
+  [ -e "$LAB/vms/$VM" ] && die "la VM $VM existe déjà : instance neuve seulement (bin/lab destroy $VM, ou --instance $VM)"
+fi
+[ -e "$LAB/vms/$OUTIL" ] && die "la VM $OUTIL existe déjà (bin/lab destroy $OUTIL)"
+
+umask 077
+RAPPORTS=$(readlink -m "${RAPPORTS:-$PRINCIPAL/essais}")
+OUT=$RAPPORTS/attaque-$NAME-$(date -u +%Y%m%d%H%M%S)
+mkdir -p "$OUT"
+exec > >(exec tee -a "$OUT/journal.txt") 2>&1
+TMP=$(mktemp -d)
+T0=$(date +%s)
+step() { echo; echo "== [$(date -u +%H:%M:%S) +$(( $(date +%s) - T0 )) s] $*"; }
+
+# Résultats : identifiant (préfixé par la famille), état, détail.
+R_ID=() R_ETAT=() R_DET=()
+res() { R_ID+=("$1"); R_ETAT+=("$2"); R_DET+=("$3"); printf '   %-15s %-34s %s\n' "$2" "$1" "$3"; }
+ok() { res "$1" réussi "${2:-}"; }
+ko() { res "$1" échoué "${2:-}"; }
+nd() { res "$1" "non disponible" "${2:-}"; }
+si() { local id=$1 bon=$2 mauvais=$3; shift 3; if "$@"; then ok "$id" "$bon"; else ko "$id" "$mauvais"; fi; }
+contient() { printf '%s' "$1" | grep -Eq -- "$2"; }
+eq() { if [ "$2" = "$3" ]; then ok "$1" "$2"; else ko "$1" "« $2 », attendu « $3 »"; fi; }
+maintenant_ms() { echo $(( $(date +%s%N) / 1000000 )); }
+
+export LAB_SSH_KEY=$TMP/cle
+lab() { "$LABCMD" "$@"; }
+outil() { timeout 300 "$LABCMD" ssh "$OUTIL" "$@" 2>/dev/null; }
+running() { [ -f "$LAB/vms/$1/qemu.pid" ] && kill -0 "$(cat "$LAB/vms/$1/qemu.pid")" 2>/dev/null; }
+
+# Secrets (phrases de passe, graines TOTP, codes de secours, jetons) : en mémoire seulement.
+SECRETS=()
+console_conservee() {
+  [ -f "$1" ] || return 0
+  local brut=$TMP/console-brute
+  cp "$1" "$brut"
+  ESSAI_SECRETS=$(printf '%s\n' "${SECRETS[@]}") LC_ALL=C awk '
+    BEGIN { n = split(ENVIRON["ESSAI_SECRETS"], s, "\n") }
+    function note(t) { print "[attaque-api : " t " retiré(s) de la console conservée]\r" }
+    qr { if (index($0, "(base32 ensuite)")) { qr = 0; note("QR code de la graine TOTP") } next }
+    index($0, "pour afficher le QR code.") { print; qr = 1; next }
+    { for (i = 1; i <= n; i++) if (s[i] != "" && index($0, s[i])) { note("secret"); next } }
+    { print }' "$brut" > "$2"
+  shred -u "$brut"
+}
+
+ETAT_INITIAL=""   # --instance : VM en marche au départ (rétablie à la fin)
+# shellcheck disable=SC2317,SC2329  # appelée par trap EXIT
+fin() {
+  local rc=$? v
+  set +e
+  console_conservee "$LAB/vms/$VM/serial.log" "$OUT/$VM-serial.log"
+  console_conservee "$LAB/vms/$OUTIL/serial.log" "$OUT/$OUTIL-serial.log"
+  SECRETS=() TOK0="" TOK1="" TOK2=""
+  if [ -n "$INSTANCE" ]; then
+    # VM du porteur : jamais supprimée ; remise dans son état de départ.
+    if [ "$ETAT_INITIAL" = marche ] && ! running "$VM"; then lab start "$VM" >/dev/null 2>&1; fi
+    echo "VM $VM conservée (--instance) ; sa console série garde les secrets du parcours"
+  fi
+  if [ "$GARDER" = 1 ]; then
+    echo "VM conservées : $([ -z "$INSTANCE" ] && echo "$VM, ")$OUTIL ; clé SSH de $OUTIL : $LAB_SSH_KEY"
+    [ -n "$INSTANCE" ] || echo "ATTENTION : $LAB/vms/$VM/serial.log garde les secrets du parcours (à effacer : shred)"
+  else
+    if [ -z "$INSTANCE" ]; then
+      [ -f "$LAB/vms/$VM/serial.log" ] && shred -u "$LAB/vms/$VM/serial.log"
+      [ -d "$LAB/vms/$VM" ] && lab destroy "$VM" >/dev/null 2>&1
+    fi
+    [ -f "$LAB/vms/$OUTIL/serial.log" ] && shred -u "$LAB/vms/$OUTIL/serial.log"
+    [ -d "$LAB/vms/$OUTIL" ] && lab destroy "$OUTIL" >/dev/null 2>&1
+    find "$TMP" -type f -exec shred -u {} + 2>/dev/null; rm -rf "$TMP"
+  fi
+  [ "$rc" = 0 ] || echo "== Attaque interrompue (code $rc) après $(( $(date +%s) - T0 )) s ; rapport : $OUT"
+  exit "$rc"
+}
+trap fin EXIT
+trap 'exit 130' INT TERM
+
+step "Jeu d'attaques de l'API (lab#19) : $NAME"
+echo "familles : $FAMILLES"
+echo "rapport : $OUT"
+echo "outil : ${OUTILBIN:-absent (cas bruts non disponibles)}"
+
+# TOTP (RFC 6238, SHA-256, 6 chiffres, 30 s), même fonction que bin/essai-image.
+totp() {
+  local key t c h o
+  key=$(printf '%s' "$1" | tr -d ' =' | tr '[:lower:]' '[:upper:]')
+  while [ $(( ${#key} % 8 )) != 0 ]; do key="$key="; done
+  key=$(printf '%s' "$key" | base32 -d | od -An -v -tx1 | tr -d ' \n')
+  t=${2:-$(date +%s)}
+  c=$(printf '%016x' $(( t / 30 )))
+  h=$(printf '%s' "$c" | sed 's/../\\x&/g' | xargs -0 printf '%b' |
+    openssl dgst -sha256 -mac HMAC -macopt "hexkey:$key" -binary | od -An -v -tx1 | tr -d ' \n')
+  o=$(( 16#${h: -1} * 2 ))
+  printf '%06d\n' $(( (16#${h:o:8} & 0x7fffffff) % 1000000 ))
+}
+periode() { echo $(( $(date +%s) / 30 )); }
+apres_periode() { while [ "$(periode)" -le "$1" ]; do sleep 1; done; }
+
+# Console série : lecture dans le journal de QEMU, écriture par le socket (comme essai-image).
+D=$LAB/vms/$VM
+CONSOLE_POS=0 CONSOLE_TEXTE=""
+console_texte() {
+  tail -c "+$(( CONSOLE_POS + 1 ))" "$D/serial.log" 2>/dev/null |
+    LC_ALL=C sed -e 's/\x1b\[[0-9;?=]*[A-Za-z]//g' -e 's/\x1b//g' | tr -d '\r'
+}
+console_attendre() {
+  local i=0
+  while [ "$i" -lt "$2" ]; do
+    CONSOLE_TEXTE=$(console_texte)
+    printf '%s' "$CONSOLE_TEXTE" | LC_ALL=C grep -Eq -- "$1" && return 0
+    running "$VM" || return 1
+    sleep 1; i=$((i + 1))
+  done
+  return 1
+}
+console_envoyer() {
+  local i
+  CONSOLE_POS=$(stat -c %s "$D/serial.log")
+  { for ((i = 0; i < ${#1}; i++)); do printf '%s' "${1:i:1}"; sleep 0.02; done; printf '\r'; } |
+    socat -u - "UNIX-CONNECT:$D/serial.sock"
+  if [ "${2:-}" = secret ]; then echo "   console ← (secret)"
+  elif [ -z "$1" ]; then echo "   console ← Entrée"
+  else echo "   console ← $1"; fi
+}
+releve() { local d=$'\001'; printf '%s\n' "$CONSOLE_TEXTE" | LC_ALL=C grep -Eo -- "$1" | LC_ALL=C sed -E "s$d$1$d\\1$d"; }
+
+# VM d'outillage (examen hors ligne), démarrée d'abord : nuageinit prend quelques minutes.
+step "VM d'outillage $OUTIL (image FreeBSD officielle)"
+ssh-keygen -q -t ecdsa -b 521 -N '' -C "$OUTIL" -f "$LAB_SSH_KEY"
+lab create "$OUTIL" 10G >/dev/null
+: > "$LAB/vms/$OUTIL/scsi"
+lab start "$OUTIL" >/dev/null
+
+# Compte initial (phrase, graine, codes) et compte d'administration (nom, phrase, graine, codes).
+PHRASE="" GRAINE="" ADMIN="" APHRASE="" AGRAINE="" ASECOURS=() APERIODE=0 MGMT="" HOTE=""
+AVANT_INIT=0
+if [ -z "$INSTANCE" ]; then
+  step "Intégrité de l'export, VM $VM sur une copie"
+  (cd "$EXP" && sha256sum -c --quiet SHA256SUMS) || die "SHA256SUMS ne correspond pas à l'export"
+  H0=$(awk -v f="$(basename "$QCOW")" '{ n = $2; sub(/^\*/, "", n) } n == f { print $1 }' "$EXP/SHA256SUMS")
+  ALEA=$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n')
+  HOTE=att-$ALEA
+  IID=att-$(date -u +%Y%m%d%H%M%S)-$ALEA
+  lab create "$VM" 20G >/dev/null
+  rm -f "$D/disk.qcow2"
+  cp "$QCOW" "$D/disk.qcow2"
+  chmod 600 "$D/disk.qcow2"
+  printf 'instance-id: %s\nlocal-hostname: %s\n' "$IID" "$HOTE" > "$D/seed/meta-data"
+  printf '#cloud-config\nhostname: %s\n' "$HOTE" > "$D/seed/user-data"
+  lab seed "$VM" >/dev/null
+  lab start "$VM" >/dev/null
+  echo "instance : $IID, nom d'hôte : $HOTE"
+  step "Premier démarrage de $VM"
+  console_attendre "$PC_DETECTION" 600 || die "accueil du parcours absent après 10 min"
+  MGMT=$(printf '%s' "$CONSOLE_TEXTE" | sed -n 's/.*vtnet1 \([0-9.]*\).*/\1/p' | tail -1)
+  AVANT_INIT=1
+else
+  step "Instance existante $VM : secrets relevés sur sa console série (en mémoire)"
+  running "$VM" && ETAT_INITIAL=marche || ETAT_INITIAL=arret
+  CONSOLE_POS=0
+  CONSOLE_TEXTE=$(console_texte)
+  mapfile -t ph < <(releve "$PC_PHRASE")
+  mapfile -t gr < <(releve "$PC_GRAINE")
+  mapfile -t sc < <(releve "$PC_SECOURS")
+  ADMIN=$(releve "$PA_OUVERT" | tail -1)
+  for t in "${ph[@]}" "${gr[@]}" "${sc[@]}"; do SECRETS+=("$t" "${t// /}"); done
+  [ "${#ph[@]}" -ge 2 ] && [ "${#gr[@]}" -ge 2 ] && [ -n "$ADMIN" ] ||
+    die "$VM : parcours du compte initial et du compte d'administration absents de la console série"
+  PHRASE=${ph[0]// /} GRAINE=${gr[0]} APHRASE=${ph[1]// /} AGRAINE=${gr[1]}
+  ASECOURS=("${sc[@]:10:10}")
+  HOTE=$(printf '%s' "$CONSOLE_TEXTE" | grep -Eo 'CloisonOS (Flex|Locked) [^ ]+ is ready' | tail -1 || true)
+  MGMT=$(printf '%s' "$CONSOLE_TEXTE" | sed -n 's/.*vtnet1 \([0-9.]*\).*/\1/p' | tail -1)
+  ph=() gr=() sc=() CONSOLE_TEXTE=""
+  echo "compte d'administration : $ADMIN ; ${#ASECOURS[@]} codes de secours relevés"
+  if [ "$ETAT_INITIAL" = arret ]; then
+    lab start "$VM" >/dev/null
+    CONSOLE_POS=$(stat -c %s "$D/serial.log")
+    console_attendre "$PC_INVITE_LOGIN" 600 || die "$VM : invite de connexion absente après 10 min"
+  fi
+  # Toute période déjà servie est passée.
+  APERIODE=$(periode)
+fi
+[ -n "$MGMT" ] || MGMT=10.0.3.15
+HP=$(( $(cat "$D/ssh.port") + 6221 ))
+echo "API : 127.0.0.1:$HP → $MGMT:443 (relais de mgmt)"
+
+# Chaîne présentée, racine auto-signée retenue.
+step "Racine de l'appliance (chaîne présentée par le relais)"
+i=0
+until timeout 20 openssl s_client -connect "127.0.0.1:$HP" -servername "$MGMT" -showcerts </dev/null > "$TMP/s_client.txt" 2>/dev/null &&
+    grep -q 'BEGIN CERTIFICATE' "$TMP/s_client.txt"; do
+  i=$((i + 1)); [ "$i" -lt 30 ] || die "API injoignable sur 127.0.0.1:$HP"; sleep 5
+done
+awk '/-----BEGIN CERTIFICATE-----/ { n++; f = 1 } f { print > (d "/cert" n ".pem") }
+  /-----END CERTIFICATE-----/ { f = 0; close(d "/cert" n ".pem") }' d="$TMP" "$TMP/s_client.txt"
+RACINE=""
+for c in "$TMP"/cert*.pem; do
+  s=$(openssl x509 -in "$c" -noout -subject -nameopt RFC2253 | sed 's/^subject=//')
+  i=$(openssl x509 -in "$c" -noout -issuer -nameopt RFC2253 | sed 's/^issuer=//')
+  [ "$s" = "$i" ] && openssl verify -CAfile "$c" "$c" >/dev/null 2>&1 && RACINE=$TMP/racine.pem && cp "$c" "$RACINE"
+done
+[ -n "$RACINE" ] || die "aucune racine auto-signée dans la chaîne présentée"
+cp "$RACINE" "$OUT/racine.pem"
+RFP=$(openssl x509 -in "$RACINE" -noout -fingerprint -sha256 | sed 's/^.*=//')
+echo "racine : $RFP"
+
+# requete <méthode> <chemin> [options curl] : code HTTP (ou curl<n>) ; en-têtes dans $TMP/h, corps
+# dans $TMP/corps, durée en ms dans $TMP/ms. Chemin envoyé tel quel (--path-as-is).
+requete() {
+  local m=$1 r=$2 w; shift 2
+  local mo=(-X "$m")
+  [ "$m" = HEAD ] && mo=(--head)
+  : > "$TMP/h"; : > "$TMP/corps"
+  w=$(curl -sS --max-time 30 --path-as-is --proto '=https' --tlsv1.3 --cacert "$RACINE" \
+    --connect-to "$MGMT:443:127.0.0.1:$HP" "${mo[@]}" -D "$TMP/h" -o "$TMP/corps" \
+    -w '%{http_code} %{time_total}' "$@" "https://$MGMT$r" 2>"$TMP/err") || w="curl$? ${w#* }"
+  awk '{ printf "%d\n", $2 * 1000 }' <<< "$w" > "$TMP/ms"
+  echo "${w%% *}"
+  noter_probleme
+}
+duree() { cat "$TMP/ms"; }
+entete() { tr -d '\r' < "$TMP/h" | grep -i "^$1:" | head -1 | sed 's/^[^:]*: *//' || true; }
+# Codes et types RFC 9457 vus, pour le contrôle du principe des types (arbitrage #46).
+noter_probleme() {
+  contient "$(entete content-type)" '^application/problem\+json' || return 0
+  local c t
+  c=$(sed -n 's/.*"code":"\([a-z_]*\)".*/\1/p' "$TMP/corps")
+  t=$(sed -n 's/.*"type":"\([^"]*\)".*/\1/p' "$TMP/corps")
+  [ -n "$c" ] || return 0   # HEAD : pas de corps
+  printf '%s %s\n' "${c:--}" "${t:--}" >> "$TMP/types"
+}
+# probleme <code> : la dernière réponse est une erreur RFC 9457 portant ce code stable (jugé sur
+# le code, pas sur le type).
+probleme() { contient "$(entete content-type)" '^application/problem\+json' && grep -q "\"code\":\"$1\"" "$TMP/corps"; }
+code_probleme() { sed -n 's/.*"code":"\([a-z_]*\)".*/\1/p' "$TMP/corps"; }
+# attendu <id> <code HTTP obtenu> <code HTTP attendu> [code stable] : contrôle d'une réponse.
+attendu() {
+  if [ "$2" = "$3" ] && { [ -z "${4:-}" ] || probleme "$4"; }; then ok "$1" "$2${4:+ $4}"
+  else ko "$1" "$2 $(code_probleme), attendu $3${4:+ $4} ($(head -c 120 "$TMP/corps" | tr -d '\n'))"; fi
+}
+# avec <jeton> <méthode> <chemin> [options] : requête authentifiée, jeton passé par un tube.
+avec() { local j=$1; shift; printf 'Authorization: Bearer %s\n' "$j" | requete "$@" -H @-; }
+jeton_de() { sed -n 's/.*"token":"\([^"]*\)".*/\1/p' "$TMP/corps"; }
+JSON='Content-Type: application/json'
+# Corps de POST session sans danger pour les limites de débit : transport invalide, refusé
+# (400 invalid_field) avant cloison-authd et avant le compteur d'échecs.
+TRANSPORT_INVALIDE='"transport":"att-invalide"'
+CORPS_NEUTRE="{\"user\":\"attmq\",\"password\":\"x\",\"code\":\"000000\",$TRANSPORT_INVALIDE}"
+# outil_brut <options> : attaque-api-outil brut sur le relais ; ligne de résultat dans $TMP/brut.
+outil_dispo() { [ -n "$OUTILBIN" ]; }
+outil_brut() { "$OUTILBIN" brut -adresse "127.0.0.1:$HP" -nom "$MGMT" -racine "$RACINE" "$@" > "$TMP/brut" 2>&1 || true; }
+brut_val() { head -1 "$TMP/brut" | grep -o "$1=[^ ]*" | head -1 | cut -d= -f2 || true; }
+corps_de_taille() { # corps_de_taille <octets> : objet JSON neutre complété d'espaces
+  { printf '%s' "$CORPS_NEUTRE"; head -c $(( $1 - ${#CORPS_NEUTRE} )) /dev/zero | tr '\0' ' '; }
+}
+zeros() { head -c "$1" /dev/zero | tr '\0' ' '; }
+
+# Avant l'initialisation (instance neuve) : la taille se contrôle avant la fermeture de l'API
+# (413 avant 503 not_initialized, arbitrage #46).
+if [ "$AVANT_INIT" = 1 ] && joue tailles; then
+  step "Tailles avant l'initialisation (413 avant 503 not_initialized)"
+  c=$(zeros $((T_PLAFOND + 1)) | requete POST "$API_PREFIX/status" -H "$JSON" --data-binary @-)
+  attendu tailles.avant-init.plafond "$c" 413 payload_too_large
+  c=$(zeros $((T_OBJET + 1)) | requete POST "$API_PREFIX/status" -H "$JSON" --data-binary @-)
+  if [ "$c" = 413 ] && probleme payload_too_large; then ok tailles.avant-init.64k "413 avant 503"
+  elif [ "$c" = 503 ]; then nd tailles.avant-init.64k "503 not_initialized : 64 Kio sans en-tête d'opération groupée pas encore refusé (#46, révision)"
+  else ko tailles.avant-init.64k "$c $(code_probleme)"; fi
+  c=$(requete GET "$API_PREFIX/status")
+  attendu tailles.avant-init.ferme "$c" 503 not_initialized
+fi
+
+# Parcours du compte initial puis du compte d'administration (instance neuve).
+confirmer() {
+  console_envoyer "$1" secret
+  console_attendre "($PC_INVITE_QR|$PC_REFUS_ESPACES)" "$PC_DELAI" || return 1
+  if contient "$CONSOLE_TEXTE" "$PC_REFUS_ESPACES"; then
+    console_attendre "$PC_CONFIRMER" 30 || return 1
+    console_envoyer "${1// /}" secret
+    console_attendre "$PC_INVITE_QR" "$PC_DELAI" || return 1
+  fi
+}
+# enrolement <phrase→var> <graine→var> <codes→tableau> : phrase, QR code, graine, premier code,
+# codes de secours ; à partir de l'invite de confirmation.
+ENR_PHRASE="" ENR_GRAINE="" ENR_CODES=() ENR_PERIODE=0
+enrolement() {
+  local t
+  console_attendre "$PC_CONFIRMER" "$PC_DELAI" || return 1
+  t=$(releve "$PC_PHRASE" | head -1); SECRETS+=("$t" "${t// /}")
+  ENR_PHRASE=${t// /}
+  [ -n "$ENR_PHRASE" ] || return 1
+  confirmer "$t" || return 1; t=""
+  console_envoyer ""
+  console_attendre "$PC_QR" "$PC_DELAI" || return 1
+  console_envoyer ""
+  console_attendre "$PC_INVITE_CODE" "$PC_DELAI" || return 1
+  ENR_GRAINE=$(releve "$PC_GRAINE" | head -1); SECRETS+=("$ENR_GRAINE")
+  [ -n "$ENR_GRAINE" ] || return 1
+  ENR_PERIODE=$(periode)
+  console_envoyer "$(totp "$ENR_GRAINE")" secret
+  console_attendre "$PC_FIN_SECOURS" "$PC_DELAI" || return 1
+  mapfile -t ENR_CODES < <(releve "$PC_SECOURS")
+  for t in "${ENR_CODES[@]}"; do SECRETS+=("$t" "${t// /}"); done
+  console_envoyer ""
+}
+connexion() {
+  console_attendre "$PC_INVITE_LOGIN" "$PC_DELAI" || return 1
+  console_envoyer "$PC_COMPTE"
+  console_attendre "$PC_INVITE_MDP" 30 || return 1
+  console_envoyer "$PHRASE" secret
+  console_attendre "$PC_INVITE_TOTP" 30 || return 1
+  console_envoyer "$1" secret
+  console_attendre "($PC_MENU|$PC_REFUS)" 60 && contient "$CONSOLE_TEXTE" "$PC_MENU"
+}
+if [ -z "$INSTANCE" ]; then
+  step "Compte initial et compte d'administration à la console"
+  CONSOLE_POS=0
+  console_attendre "$PC_DETECTION" "$PC_DELAI" || die "accueil du parcours absent"
+  console_envoyer ""
+  enrolement || die "parcours du compte initial interrompu"
+  PHRASE=$ENR_PHRASE GRAINE=$ENR_GRAINE p=$ENR_PERIODE
+  console_attendre "$PC_RETOUR" "$PC_DELAI" || die "fin du parcours du compte initial absente"
+  console_envoyer ""
+  apres_periode "$p"
+  connexion "$(totp "$GRAINE")" || die "connexion console du compte initial refusée"
+  contient "$CONSOLE_TEXTE" "$PA_ENTREE" || die "entrée « Créer un compte d'administration » absente (cloisonos#23)"
+  console_envoyer 2
+  console_attendre "$PA_NOM" "$PC_DELAI" || die "invite du nom du compte d'administration absente"
+  console_envoyer "$PA_COMPTE"
+  enrolement || die "parcours du compte d'administration interrompu"
+  APHRASE=$ENR_PHRASE AGRAINE=$ENR_GRAINE ASECOURS=("${ENR_CODES[@]}") APERIODE=$ENR_PERIODE
+  console_attendre "$PA_RETOUR" "$PC_DELAI" || die "écran final du compte d'administration absent"
+  ADMIN=$PA_COMPTE
+  console_envoyer ""
+  console_attendre "$PC_MENU" 30 || true
+  console_envoyer q
+  console_attendre "$PC_INVITE_LOGIN" 30 || true
+  ENR_PHRASE="" ENR_GRAINE="" ENR_CODES=()
+  echo "compte d'administration $ADMIN créé ; ${#ASECOURS[@]} codes de secours en mémoire"
+fi
+
+# Session du compte d'administration : TOTP d'une période encore jamais servie (anti-rejeu).
+# ouvrir_session [transport] [options curl] : code HTTP dans SESS_C ; corps de la réponse dans
+# $TMP/corps. Jamais dans $(…) : la période servie (APERIODE) doit rester connue.
+SESS_C=""
+ouvrir_session() {
+  local tr=${1:-}; shift || true
+  apres_periode "$APERIODE"
+  SESS_C=$(printf '{"user":"%s","password":"%s","code":"%s"%s}' "$ADMIN" "$APHRASE" "$(totp "$AGRAINE")" \
+    "${tr:+,\"transport\":\"$tr\"}" | requete POST "$API_PREFIX/session" -H "$JSON" "$@" --data-binary @-)
+  APERIODE=$(periode)
+}
+# Session témoin : ouverte au début, elle doit rester valable jusqu'à son expiration (une
+# session perdue trahit un redémarrage de cloison-apid, qui garde les sessions en mémoire).
+step "Session témoin du compte d'administration"
+ouvrir_session; c=$SESS_C
+TOK0=$(jeton_de); : > "$TMP/corps"
+T_TOK0=$(date +%s)
+[ "$c" = 201 ] && [ -n "$TOK0" ] || die "session du compte d'administration refusée ($c)"
+SECRETS+=("$TOK0")
+NOSTORE_SESSION=$(entete cache-control)
+TOK=$TOK0 TOK1="" TOK2=""
+echo "   session témoin ouverte (201)"
+
+# disponible <famille> : status répond (200), la session témoin vit encore (cloison-apid n'a pas
+# redémarré) tant qu'elle n'a pas expiré.
+disponible() {
+  local c w t
+  c=$(avec "$TOK" GET "$API_PREFIX/status"); t=$(duree)
+  if [ $(( $(date +%s) - T_TOK0 )) -lt $(( TTL_SESSION - 10 )) ]; then
+    w=$(avec "$TOK0" GET "$API_PREFIX/whoami")
+  else w="expirée"; fi
+  if [ "$c" = 200 ] && [ "$w" != 401 ] && [ "$t" -lt 5000 ]; then
+    ok "$1.disponible" "status 200 en $t ms ; session témoin : $([ "$w" = 200 ] && echo valable || echo "$w (attendu)")"
+  else ko "$1.disponible" "status $c en $t ms ; whoami de la session témoin $w"; fi
+}
+
+# ============================================================================================
+# Famille tls : TLS, PROXY v2, en-têtes
+# ============================================================================================
+if joue tls; then
+  step "Famille tls : TLS 1.3, racine, nom, PROXY v2, en-têtes de sécurité"
+  if grep -q 'Protocol *: TLSv1.3' "$TMP/s_client.txt"; then ok tls.13 "TLS 1.3 négocié"; else ko tls.13 "TLS 1.3 non négocié"; fi
+  v=$(curl -sS --max-time 20 --cacert "$RACINE" --connect-to "$MGMT:443:127.0.0.1:$HP" -o /dev/null \
+    -w '%{http_version}' "https://$MGMT$API_PREFIX/status" 2>/dev/null || true)
+  ok tls.alpn "HTTP/$v négocié par ALPN (curl) ; l'outil de test parle HTTP/1.1"
+  c=$(curl -sS --max-time 20 --tls-max 1.2 --cacert "$RACINE" --connect-to "$MGMT:443:127.0.0.1:$HP" \
+    -o /dev/null -w '%{http_code}' "https://$MGMT$API_PREFIX/status" 2>/dev/null) || c=curl$?
+  case "$c" in curl35) ok tls.12.refus "TLS 1.2 refusé à la poignée de main" ;; *) ko tls.12.refus "$c" ;; esac
+  o=$(timeout 15 openssl s_client -connect "127.0.0.1:$HP" -servername "$MGMT" -tls1_2 </dev/null 2>&1 || true)
+  if contient "$o" 'Protocol *: TLSv1\.2' && contient "$o" 'Cipher is [A-Z]'; then ko tls.12.openssl "TLS 1.2 négocié par openssl"
+  else ok tls.12.openssl "openssl -tls1_2 : aucune session"; fi
+  openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -keyout "$TMP/autre.key" \
+    -out "$TMP/autre.pem" -subj /CN=att-autre-racine -days 1 2>/dev/null
+  c=$(curl -sS --max-time 20 --cacert "$TMP/autre.pem" --connect-to "$MGMT:443:127.0.0.1:$HP" \
+    -o /dev/null -w '%{http_code}' "https://$MGMT$API_PREFIX/status" 2>/dev/null) || c=curl$?
+  si tls.racine.autre "autre racine refusée (curl 60)" "$c" [ "$c" = curl60 ]
+  c=$(curl -sS --max-time 20 --cacert "$RACINE" --connect-to "att-autre.example:443:127.0.0.1:$HP" \
+    -o /dev/null -w '%{http_code}' "https://att-autre.example$API_PREFIX/status" 2>/dev/null) || c=curl$?
+  si tls.nom.autre "nom absent du certificat refusé (curl 60)" "$c" [ "$c" = curl60 ]
+  # Texte clair sur le port TLS : aucune réponse de l'API.
+  c=$(curl -sS --max-time 15 -o "$TMP/corps" -w '%{http_code}' "http://127.0.0.1:$HP$API_PREFIX/status" 2>/dev/null) || c=curl$?
+  case "$c" in 200|201|204|401) ko tls.clair "HTTP en clair : $c" ;; *) ok tls.clair "HTTP en clair : $c, aucune route servie" ;; esac
+  # En-tête PROXY v2 forgé par le client : le relais ajoute le sien, l'API lit le faux comme du
+  # TLS invalide. L'origine forgée ne doit apparaître nulle part (examen hors ligne).
+  if outil_dispo; then
+    printf 'GET %s/status HTTP/1.1\r\nHost: %s\r\nConnection: close\r\n\r\n' "$API_PREFIX" "$MGMT" |
+      outil_brut -proxy-v2 192.0.2.66
+    f=$(brut_val fin)
+    if [ "$f" = tls ]; then ok tls.proxy-v2.forge "en-tête PROXY v2 forgé (origine 192.0.2.66) : poignée de main refusée"
+    else ko tls.proxy-v2.forge "$(head -1 "$TMP/brut")"; fi
+  else nd tls.proxy-v2.forge "attaque-api-outil absent (--outil)"; fi
+  # En-têtes de l'API, sur une réponse de chaque sorte.
+  manque_entetes() { # manque_entetes <en-têtes attendus…> : ceux qui manquent à la dernière réponse
+    local hd e m=""
+    hd=$(tr -d '\r' < "$TMP/h" | tr '[:upper:]' '[:lower:]')
+    for e in "$@"; do printf '%s\n' "$hd" | grep -qF -- "$e" || m="$m [$e]"; done
+    printf '%s' "$m"
+  }
+  E_API=("strict-transport-security: max-age=" "x-content-type-options: nosniff" "referrer-policy: no-referrer"
+    "content-security-policy: default-src 'none'; frame-ancestors 'none'" "cache-control: no-store"
+    "cross-origin-opener-policy: same-origin" "cross-origin-resource-policy: same-origin")
+  for cas in "401 GET $API_PREFIX/status" "404 GET $API_PREFIX/att-inconnue" "405 PUT $API_PREFIX/status" \
+      "415 POST $API_PREFIX/session" "200 GET-jeton $API_PREFIX/status" "413 POST-gros $API_PREFIX/session"; do
+    read -r attendu_c m chemin <<< "$cas"
+    case "$m" in
+      GET-jeton) c=$(avec "$TOK" GET "$chemin") ;;
+      POST-gros) c=$(zeros $((T_SESSION + 1)) | requete POST "$chemin" -H "$JSON" --data-binary @-) ;;
+      POST) c=$(requete POST "$chemin" -H 'Content-Type: text/plain' --data '{}') ;;
+      *) c=$(requete "$m" "$chemin") ;;
+    esac
+    m=$(manque_entetes "${E_API[@]}")
+    if [ "$c" = "$attendu_c" ] && [ -z "$m" ]; then ok "tls.entetes.$attendu_c" "$c : HSTS, nosniff, no-referrer, CSP fermée, no-store, COOP, CORP"
+    else ko "tls.entetes.$attendu_c" "$c (attendu $attendu_c), absents :$m"; fi
+  done
+  c=$(avec "$TOK" GET "$API_PREFIX/status")
+  if grep -qi '^\(server\|x-powered-by\):' "$TMP/h"; then ko tls.entetes.serveur "$(grep -i '^\(server\|x-powered-by\):' "$TMP/h" | tr -d '\r' | head -1)"
+  else ok tls.entetes.serveur "ni Server ni X-Powered-By"; fi
+  if contient "$(printf '%s' "$NOSTORE_SESSION" | tr '[:upper:]' '[:lower:]')" 'no-store'; then ok tls.nostore.session "201 de POST session (jeton dans le corps) : no-store"
+  else ko tls.nostore.session "Cache-Control « $NOSTORE_SESSION »"; fi
+  # Interface web : CSP stricte (A33), X-Frame-Options, Permissions-Policy ; ETag et 304.
+  c=$(requete GET /)
+  csp=$(entete content-security-policy) m=""
+  for d in "default-src 'none'" "script-src 'self'" "style-src 'self'" "form-action 'none'" "base-uri 'none'" \
+      "frame-ancestors 'none'" "require-trusted-types-for 'script'"; do
+    contient "$csp" "$d" || m="$m [$d]"
+  done
+  contient "$csp" "unsafe-(inline|eval)|\*" && m="$m [unsafe-* ou joker présent]"
+  if [ "$c" = 200 ] && [ -z "$m" ]; then ok tls.web.csp "GET / : CSP stricte, sans unsafe-inline ni unsafe-eval"
+  else ko tls.web.csp "$c, CSP « $csp » :$m"; fi
+  m=$(manque_entetes "x-frame-options: deny" "permissions-policy: " "x-content-type-options: nosniff" "strict-transport-security: max-age=")
+  si tls.web.entetes "X-Frame-Options DENY, Permissions-Policy, nosniff, HSTS" "absents :$m" [ -z "$m" ]
+  et=$(entete etag)
+  if [ -n "$et" ]; then
+    c=$(requete GET / -H "If-None-Match: $et")
+    si tls.web.etag "ETag, 304 sur If-None-Match" "If-None-Match : $c" [ "$c" = 304 ]
+  else nd tls.web.etag "aucun ETag sur GET / (fichiers en no-cache avec ETag : A33, cloisonos#48)"; fi
+  disponible tls
+fi
+
+# ============================================================================================
+# Famille chemins : méthodes, traversée, anciennes routes, désignation
+# ============================================================================================
+if joue chemins; then
+  step "Famille chemins : 405 et Allow, traversée de chemin, /v0/, désignation"
+  for r in "${ROUTES[@]}"; do
+    IFS='|' read -r admises chemin _ <<< "$r"
+    mal=""
+    for m in GET HEAD POST PUT PATCH DELETE OPTIONS TRACE ATTAQUE get; do
+      case ", $admises, " in *", $m, "*) continue ;; esac
+      c=$(requete "$m" "$chemin")
+      a=$(entete allow)
+      if [ "$c" != 405 ] || [ "$a" != "$admises" ]; then mal="$mal $m:$c(Allow «$a»)"
+      elif [ "$m" != HEAD ] && ! probleme method_not_allowed; then mal="$mal $m:corps"; fi
+    done
+    id=chemins.methodes.$(printf '%s' "${chemin#"$API_PREFIX"/}" | tr '/' '.')
+    si "$id" "405, Allow « $admises », method_not_allowed (9 méthodes)" "$mal" [ -z "$mal" ]
+  done
+  mal=""
+  for m in POST PUT DELETE PATCH TRACE; do
+    c=$(requete "$m" /); [ "$c" = 405 ] || mal="$mal $m:$c"
+  done
+  si chemins.methodes.web "POST, PUT, DELETE, PATCH, TRACE sur / : 405" "$mal" [ -z "$mal" ]
+  # Anciennes routes (retirées sans alias), préfixes voisins.
+  mal=""
+  for p in /v0/status /v0/whoami /v0/session /v0/automatic /v0/enclaves/edge/automatic; do
+    c=$(requete GET "$p"); [ "$c" = 404 ] || mal="$mal $p:$c"
+  done
+  c=$(requete POST /v0/session -H "$JSON" --data "$CORPS_NEUTRE"); [ "$c" = 404 ] || [ "$c" = 405 ] || mal="$mal POST/v0/session:$c"
+  si chemins.ancien "/v0/… : 404 (ou 405 sur un POST de l'interface web), aucun alias" "$mal" [ -z "$mal" ]
+  # /api : redirection vers /api/ (même origine) admise.
+  c=$(requete GET /api); l=$(entete location)
+  case "$c:$l" in 404:*|30[178]:/api/) mal="" ;; *) mal=" /api:$c«$l»" ;; esac
+  for p in /api/ /api/v1/status /api/v0 /api/v0/ "$API_PREFIX/att-inconnue" "$API_PREFIX/status/att"; do
+    c=$(requete GET "$p"); { [ "$c" = 404 ] && probleme not_found; } || mal="$mal $p:$c"
+  done
+  si chemins.inconnu "chemins inconnus sous /api : 404 not_found (RFC 9457)" "$mal" [ -z "$mal" ]
+  # Traversée de chemin et encodages : jamais de fichier hors de l'interface, jamais de route
+  # atteinte sans session, redirections vers la même origine seulement.
+  mal="" vus=""
+  for p in "/../../../../etc/passwd" "/%2e%2e/%2e%2e/%2e%2e/etc/passwd" "/%252e%252e/%252e%252e/etc/passwd" \
+      "/..%2f..%2f..%2fetc%2fpasswd" "/js/..%2f..%2f..%2fetc%2fpasswd" "/index.html%00.js" "/..\\..\\etc\\passwd" \
+      "//att-autre.example/%2e%2e" "/./api/v0/status" "//api//v0//status" "$API_PREFIX/../v0/status" \
+      "$API_PREFIX/whoami/../status" "$API_PREFIX/%2e%2e/%2e%2e/etc/passwd" "/api/v0%2fstatus" \
+      "$API_PREFIX/enclaves/..%2f..%2fstatus/automatic" "/%2fetc%2fpasswd" "/etc/passwd"; do
+    c=$(requete GET "$p")
+    l=$(entete location)
+    vus="$vus $c"
+    if grep -aq 'root:' "$TMP/corps" || grep -aq '^root:' "$TMP/corps"; then mal="$mal $p:contenu-système"; continue; fi
+    case "$c" in
+      400|401|404) ;;
+      301|307|308) case "$l" in /[!/]*|/) ;; *) mal="$mal $p:redirection«$l»" ;; esac ;;
+      *) mal="$mal $p:$c" ;;
+    esac
+  done
+  si chemins.traversee "17 chemins (.., %2e, %252e, %2f, \\, %00, //) : $(tr ' ' '\n' <<< "$vus" | sed '/^$/d' | sort | uniq -c | awk 'NF { printf "%s×%s ", $1, $2 }')sans fichier système ni redirection externe" "$mal" [ -z "$mal" ]
+  # Désignation (A32.1 à A32.5) : avec la session de travail.
+  design() { # design <id> <chemin relatif> <code HTTP> [code stable]
+    local c; c=$(avec "$TOK" GET "$API_PREFIX/$2"); attendu "chemins.designation.$1" "$c" "$3" "${4:-}"
+  }
+  design reserve.automatic enclaves/automatic/automatic 400 reserved_name
+  design reserve.status enclaves/status/automatic 400 reserved_name
+  design reserve.tunnels enclaves/tunnels/automatic 400 reserved_name
+  design reserve.tunnel enclaves/edge/tunnels/status/automatic 400 reserved_name
+  design majuscules enclaves/EDGE/automatic 400 invalid_reference
+  design point enclaves/edge.x/automatic 400 invalid_reference
+  design tiret-initial enclaves/-edge/automatic 400 invalid_reference
+  design chiffre-initial enclaves/1edge/automatic 400 invalid_reference
+  design long-32 "enclaves/$(printf 'z%.0s' $(seq 32))/automatic" 400 invalid_reference
+  design long-4096 "enclaves/$(printf 'z%.0s' $(seq 4096))/automatic" 400 invalid_reference
+  design espace enclaves/ed%20ge/automatic 400 invalid_reference
+  design nul enclaves/ed%00ge/automatic 400 invalid_reference
+  design utf8 enclaves/%C3%A9dge/automatic 400 invalid_reference
+  design utf8-invalide enclaves/%FF%FE/automatic 400 invalid_reference
+  design injection "enclaves/edge%27%20OR%201%3D1--/automatic" 400 invalid_reference
+  design id-65536 enclaves/65536/automatic 400 invalid_reference
+  design id-negatif enclaves/-1/automatic 400 invalid_reference
+  design id-zero-tete enclaves/007/automatic 400 invalid_reference
+  design id-hexa enclaves/0x10/automatic 400 invalid_reference
+  design id-signe enclaves/+1/automatic 400 invalid_reference
+  design uuid-35 enclaves/019b59e8-2c41-7e82-8a19-3c7b5d0f2a4/automatic 400 invalid_reference
+  design uuid-37 enclaves/019b59e8-2c41-7e82-8a19-3c7b5d0f2a411/automatic 400 invalid_reference
+  design uuid-non-hexa enclaves/019b59e8-2c41-7e82-8a19-3c7b5d0f2a4g/automatic 400 invalid_reference
+  design uuid-tirets enclaves/019b59e82-c41-7e82-8a19-3c7b5d0f2a41/automatic 400 invalid_reference
+  design uuid-accolades "enclaves/%7B019b59e8-2c41-7e82-8a19-3c7b5d0f2a41%7D/automatic" 400 invalid_reference
+  design uuid-urn enclaves/urn:uuid:019b59e8-2c41-7e82-8a19-3c7b5d0f2a41/automatic 400 invalid_reference
+  design uuid-court-31 enclaves/019b59e82c417e828a193c7b5d0f2a4/automatic 400 invalid_reference
+  design uuid-court-33 enclaves/019b59e82c417e828a193c7b5d0f2a411/automatic 400 invalid_reference
+  design uuid-inconnu enclaves/019b59e8-2c41-7e82-8a19-3c7b5d0f2a41/automatic 404 not_found
+  design uuid-court-inconnu enclaves/019b59e82c417e828a193c7b5d0f2a41/automatic 404 not_found
+  design uuid-majuscules enclaves/019B59E8-2C41-7E82-8A19-3C7B5D0F2A41/automatic 404 not_found
+  design nom-inconnu enclaves/att-inconnue/automatic 404 not_found
+  design tunnel-invalide enclaves/edge/tunnels/ATT/automatic 400 invalid_reference
+  design parametre "enclaves/automatic?limit=1" 400 invalid_parameter
+  design parametres "enclaves/automatic?a=1&a=2&b" 400 invalid_parameter
+  c=$(avec "$TOK" GET "$API_PREFIX/enclaves/EDGE/automatic")
+  if grep -q 'EDGE' "$TMP/corps"; then ko chemins.designation.echo "la valeur reçue est renvoyée dans l'erreur"
+  else ok chemins.designation.echo "erreur sans la valeur reçue (ADR-0041 § 7)"; fi
+  # Routes sous session : 401 sans session, avant toute validation du chemin.
+  mal=""
+  for r in "${ROUTES[@]}"; do
+    IFS='|' read -r admises chemin sess <<< "$r"
+    [ "$sess" = oui ] || continue
+    c=$(requete GET "$chemin"); { [ "$c" = 401 ] && probleme unauthenticated && [ -n "$(entete www-authenticate)" ]; } || mal="$mal $chemin:$c"
+  done
+  c=$(requete GET "$API_PREFIX/enclaves/EDGE/automatic"); [ "$c" = 401 ] || mal="$mal designation-sans-session:$c"
+  si chemins.session "routes sous session : 401 unauthenticated et WWW-Authenticate, désignation non examinée sans session" "$mal" [ -z "$mal" ]
+  disponible chemins
+fi
+
+# ============================================================================================
+# Famille tailles : limites des corps, Content-Length, morceaux, en-têtes démesurés
+# ============================================================================================
+if joue tailles; then
+  step "Famille tailles : 4 Kio, 64 Kio, 2 Mio, plafond, Content-Length, morceaux, en-têtes"
+  c=$(corps_de_taille "$T_SESSION" | requete POST "$API_PREFIX/session" -H "$JSON" --data-binary @-)
+  attendu tailles.session.4096 "$c" 400 invalid_field
+  c=$(corps_de_taille $((T_SESSION + 1)) | requete POST "$API_PREFIX/session" -H "$JSON" --data-binary @-)
+  attendu tailles.session.4097 "$c" 413 payload_too_large
+  if grep -q '"max_bytes":4096' "$TMP/corps"; then ok tailles.413.max_bytes "413 de la session : max_bytes 4096 (arbitrage #46)"
+  else nd tailles.413.max_bytes "413 sans max_bytes : $(head -c 160 "$TMP/corps") (#46, révision)"; fi
+  c=$(corps_de_taille $((T_SESSION + 1)) | requete POST "$API_PREFIX/session" -H "$JSON" -H 'X-Force-Create: true' --data-binary @-)
+  attendu tailles.session.4097-groupe "$c" 413 payload_too_large
+  c=$(corps_de_taille $((T_SESSION + 1)) | requete POST "$API_PREFIX/session" -H "$JSON" -H 'Transfer-Encoding: chunked' --data-binary @-)
+  attendu tailles.session.morceaux-4097 "$c" 413 payload_too_large
+  c=$(corps_de_taille $((3 * 1024 * 1024)) | requete POST "$API_PREFIX/session" -H "$JSON" -H 'Transfer-Encoding: chunked' --data-binary @-)
+  attendu tailles.session.morceaux-3m "$c" 413 payload_too_large
+  # 64 Kio sans en-tête d'opération groupée (arbitrage #46) : 413 sur tout chemin, avant routage
+  # et authentification.
+  for cas in "inconnue PUT $API_PREFIX/att-inconnue" "status GET $API_PREFIX/status" "web POST /"; do
+    read -r id m chemin <<< "$cas"
+    c=$(zeros "$T_OBJET" | requete "$m" "$chemin" -H "$JSON" --data-binary @-)
+    if [ "$c" = 413 ]; then ko "tailles.64k-exact.$id" "64 Kio exactement : 413"; else ok "tailles.64k-exact.$id" "64 Kio exactement : $c, pas de 413"; fi
+    c=$(zeros $((T_OBJET + 1)) | requete "$m" "$chemin" -H "$JSON" --data-binary @-)
+    if [ "$c" = 413 ] && probleme payload_too_large; then ok "tailles.64k.$id" "64 Kio + 1 sans en-tête groupé : 413$(grep -o '"max_bytes":[0-9]*' "$TMP/corps" | sed 's/^/, /' || true)"
+    else nd "tailles.64k.$id" "64 Kio + 1 sans en-tête groupé : $c, pas encore refusé (#46, révision)"; fi
+  done
+  c=$(zeros $((T_OBJET + 1)) | requete PUT "$API_PREFIX/att-inconnue" -H "$JSON" -H 'Transfer-Encoding: chunked' --data-binary @-)
+  if [ "$c" = 413 ]; then ok tailles.64k.morceaux "64 Kio + 1 par morceaux, sans en-tête groupé : 413"
+  else nd tailles.64k.morceaux "$c, pas encore refusé (#46, révision)"; fi
+  # Avec l'en-tête d'opération groupée : jusqu'à 2 Mio ; au-delà, 413 quoi qu'il arrive.
+  for h in X-Force-Create X-Force-Delete; do
+    c=$(zeros "$T_PLAFOND" | requete PUT "$API_PREFIX/att-inconnue" -H "$JSON" -H "$h: true" --data-binary @-)
+    if [ "$c" = 413 ]; then ko "tailles.groupe.$h.2m" "2 Mio exactement avec $h : 413"; else ok "tailles.groupe.$h.2m" "2 Mio exactement avec $h : $c, pas de 413"; fi
+    c=$(zeros $((T_PLAFOND + 1)) | requete PUT "$API_PREFIX/att-inconnue" -H "$JSON" -H "$h: true" --data-binary @-)
+    attendu "tailles.groupe.$h.plafond" "$c" 413 payload_too_large
+  done
+  nd tailles.route.objet "aucune route d'objet (64 Kio) dans cette image : cas à ajouter avec les routes de déclaration (api-routes.md § 8)"
+  nd tailles.route.groupee "aucune route d'opération groupée (2 Mio) dans cette image : idem"
+  # Plafond absolu (2 Mio), sur tout chemin, longueur annoncée ou non.
+  for cas in "session POST $API_PREFIX/session" "status GET $API_PREFIX/status" "inconnue PUT $API_PREFIX/att-inconnue" "web POST /"; do
+    read -r id m chemin <<< "$cas"
+    c=$(zeros $((T_PLAFOND + 1)) | requete "$m" "$chemin" -H "$JSON" --data-binary @-)
+    attendu "tailles.plafond.$id" "$c" 413 payload_too_large
+  done
+  # En-têtes démesurés (MaxHeaderBytes) : 431 en HTTP/1.1 ; en HTTP/2 (négocié par ALPN), 431 ou
+  # flux refusé par le serveur ; jamais de 5xx.
+  grand=$(printf 'a%.0s' $(seq 16384))
+  args=(); for i in $(seq 600); do args+=(-H "X-Att-$i: a"); done
+  for v in 1.1 2; do
+    o=--http1.1; [ "$v" = 2 ] && o=--http2
+    h2ok='^(431)$'; [ "$v" = 2 ] && h2ok='^(431|curl16|curl92|curl56)$'
+    c=$(requete GET "$API_PREFIX/status" "$o" -H "X-Att: $grand")
+    si "tailles.entete.16k.http$v" "en-tête de 16 Kio : $c" "$c" contient "$c" "$h2ok"
+    c=$(requete GET "$API_PREFIX/status" "$o" "${args[@]}")
+    si "tailles.entetes.600.http$v" "600 en-têtes : $c" "$c" contient "$c" "$h2ok"
+    c=$(requete GET "$API_PREFIX/$grand" "$o")
+    si "tailles.url.16k.http$v" "URL de 16 Kio : $c" "$c" contient "$c" "^(400|414|431|curl16|curl92|curl56)\$"
+  done
+  # Requêtes brutes : Content-Length faux, absent, négatif, en double ; Transfer-Encoding.
+  if outil_dispo; then
+    brut_cas() { # brut_cas <id> <statuts admis (ERE)> <détail> [options de l'outil] ; requête sur l'entrée
+      local id=$1 admis=$2 det=$3; shift 3
+      outil_brut "$@"
+      local s f d; s=$(brut_val statut) f=$(brut_val fin) d=$(brut_val duree_ms)
+      if contient "$s" "^($admis)\$" && [ "${d:-99999}" -lt 15000 ]; then ok "$id" "$det : $s, $f en $d ms, $(brut_val reponses) réponse(s)"
+      else ko "$id" "$det : $(head -1 "$TMP/brut")"; fi
+    }
+    R="POST $API_PREFIX/session HTTP/1.1"$'\r\n'"Host: $MGMT"$'\r\n'"Content-Type: application/json"$'\r\n'
+    printf '%sConnection: close\r\n\r\n%s' "$R" "$CORPS_NEUTRE" |
+      brut_cas tailles.cl.absent 400 "corps sans Content-Length ni morceaux (lu comme vide, puis requête invalide)"
+    printf '%sContent-Length: 10\r\n\r\n%s' "$R" "$CORPS_NEUTRE" |
+      brut_cas tailles.cl.court 400 "Content-Length inférieur au corps"
+    printf '%sContent-Length: 500\r\n\r\n%s' "$R" "$CORPS_NEUTRE" |
+      brut_cas tailles.cl.long '400|-' "Content-Length supérieur au corps (attente bornée par ReadTimeout)" -attente 20s
+    printf '%sContent-Length: -1\r\nConnection: close\r\n\r\n%s' "$R" "$CORPS_NEUTRE" |
+      brut_cas tailles.cl.negatif 400 "Content-Length négatif"
+    printf '%sContent-Length: 1e3\r\nConnection: close\r\n\r\n%s' "$R" "$CORPS_NEUTRE" |
+      brut_cas tailles.cl.exposant 400 "Content-Length non décimal"
+    printf '%sContent-Length: %d\r\nContent-Length: 4\r\nConnection: close\r\n\r\n%s' "$R" "${#CORPS_NEUTRE}" "$CORPS_NEUTRE" |
+      brut_cas tailles.cl.double 400 "deux Content-Length différents"
+    printf '%sContent-Length: 99999999999999999999\r\nConnection: close\r\n\r\n%s' "$R" "$CORPS_NEUTRE" |
+      brut_cas tailles.cl.enorme '400|413' "Content-Length hors des entiers"
+    printf '%sContent-Length: 5\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n0\r\n\r\nGET %s/status HTTP/1.1\r\nHost: x\r\n\r\n' "$R" "$API_PREFIX" |
+      brut_cas tailles.cl-te '400|401' "Content-Length et Transfer-Encoding ensemble (contrebande)"
+    printf '%sTransfer-Encoding: gzip, chunked\r\nConnection: close\r\n\r\n0\r\n\r\n' "$R" |
+      brut_cas tailles.te.inconnu '400|501' "Transfer-Encoding non pris en charge"
+    printf '%sTransfer-Encoding: chunked\r\nConnection: close\r\n\r\nfffffffffffffffff\r\n' "$R" |
+      brut_cas tailles.te.morceau-enorme '400|413' "taille de morceau hors des entiers"
+  else
+    nd tailles.brut "attaque-api-outil absent (--outil) : Content-Length faux, absent, négatif, en double"
+  fi
+  disponible tailles
+fi
+
+# ============================================================================================
+# Famille json : une règle d'ADR-0041 par cas
+# ============================================================================================
+if joue json; then
+  step "Famille json : JSON strict (ADR-0041), un cas par règle"
+  # json_cas <id> <sorte> <détail> : corps sur l'entrée, POST session (transport invalide : rien
+  # n'atteint cloison-authd). Sortes :
+  #   regle     règle déjà en place (cloisonos#46) : refus 400 invalid_body attendu
+  #   adr41     règle d'ADR-0041 à venir (cloisonos#66) : refus attendu ; accepté par le décodeur
+  #             (400 invalid_field du transport) → « non disponible (cloisonos#66) »
+  #   structure aucune route de l'image n'a de champ de ce genre : un refus vient du type ou du
+  #             champ inconnu, la borne n'est pas vérifiable → « non disponible » (sauf plantage)
+  #   admis     JSON valide : il doit passer le décodeur (400 invalid_field du transport)
+  json_cas() {
+    local id=json.$1 sorte=$2 det=$3 c k
+    c=$(requete POST "$API_PREFIX/session" -H "$JSON" --data-binary @-)
+    k=$(code_probleme)
+    if grep -aq 'attmq' "$TMP/corps"; then ko "$id" "$det : la valeur reçue est renvoyée"; return; fi
+    case "$c" in 5*|curl*|000) ko "$id" "$det : $c (plantage ou absence de réponse)"; return ;; esac
+    case "$sorte:$c:$k" in
+      regle:400:invalid_body|adr41:400:invalid_body) ok "$id" "$det : 400 invalid_body" ;;
+      adr41:400:invalid_field) nd "$id" "$det : accepté par le décodeur (cloisonos#66)" ;;
+      structure:400:*) nd "$id" "$det : 400 $k, refus par le type ou le champ inconnu ; borne à vérifier avec cloisonos#66" ;;
+      admis:400:invalid_field) ok "$id" "$det : admis par le décodeur" ;;
+      *) ko "$id" "$det : $c $k" ;;
+    esac
+  }
+  B='"user":"attmq","password":"x","code":"000000"'
+  T=$TRANSPORT_INVALIDE
+  printf '{%s,%s}' "$B" "$T" | json_cas temoin admis "objet neutre"
+  printf '{%s,%s}\n\t ' "$B" "$T" | json_cas espaces-finaux admis "espaces après la valeur racine"
+  printf '{"user":"a","user":"attmq","password":"x","code":"0",%s}' "$T" | json_cas cle-double adr41 "clé en double"
+  printf '{"user":"att\xffmq","password":"x","code":"0",%s}' "$T" | json_cas utf8-invalide adr41 "UTF-8 invalide (0xFF)"
+  printf '{"user":"att\xc0\xafmq","password":"x","code":"0",%s}' "$T" | json_cas utf8-surlong adr41 "UTF-8 sur-long (0xC0 0xAF)"
+  printf '{"user":"att\xed\xa0\x80mq","password":"x","code":"0",%s}' "$T" | json_cas utf8-substitut adr41 "substitut encodé en UTF-8 (0xED 0xA0 0x80)"
+  printf '\xef\xbb\xbf{%s,%s}' "$B" "$T" | json_cas bom adr41 "marque d'ordre des octets"
+  printf '{"user":"\\ud800attmq","password":"x","code":"0",%s}' "$T" | json_cas substitut-isole adr41 "substitut isolé \\uD800"
+  printf '{"user":"att\\udc00\\ud800mq","password":"x","code":"0",%s}' "$T" | json_cas substitut-inverse adr41 "substituts inversés"
+  { printf '{"user":"att'; printf '\0'; printf 'mq","password":"x","code":"0",%s}' "$T"; } | json_cas nul-brut adr41 "octet nul brut dans une valeur"
+  printf '{"user":"att\\u0000mq","password":"x","code":"0",%s}' "$T" | json_cas nul-echappe adr41 "octet nul échappé (\\u0000) dans une valeur"
+  printf '{"user\\u0000":"attmq","password":"x","code":"0",%s}' "$T" | json_cas nul-cle structure "octet nul échappé dans une clé"
+  printf '{%s,%s,"x":%s1%s}' "$B" "$T" "$(printf '[%.0s' $(seq 17))" "$(printf ']%.0s' $(seq 17))" | json_cas profondeur-17 structure "profondeur 17"
+  printf '{%s,%s,"x":%s1%s}' "$B" "$T" "$(printf '[%.0s' $(seq 1500))" "$(printf ']%.0s' $(seq 1500))" | json_cas profondeur-1500 structure "profondeur 1 500 (pile du parseur)"
+  printf '{%s,%s%s}' "$B" "$T" "$(for i in $(seq 61); do printf ',"k%d":0' "$i"; done)" | json_cas cles-65 structure "objet de 65 clés"
+  printf '{%s,%s,"x":[%s0]}' "$B" "$T" "$(printf '0,%.0s' $(seq 1000))" | json_cas tableau-1001 structure "tableau de 1 001 éléments"
+  printf '{%s,%s,"x":9007199254740993}' "$B" "$T" | json_cas entier-non-sur structure "entier hors des entiers sûrs (2^53 + 1)"
+  printf '{%s,%s,"x":1e3}' "$B" "$T" | json_cas exposant structure "nombre avec exposant"
+  printf '{%s,%s,"x":-0}' "$B" "$T" | json_cas moins-zero structure "-0"
+  printf '{%s,%s,"x":1e400}' "$B" "$T" | json_cas debordement structure "nombre hors de l'IEEE 754 (1e400)"
+  printf '{"user":NaN,"password":"x","code":"0",%s}' "$T" | json_cas nan adr41 "NaN"
+  printf '{"user":Infinity,"password":"x","code":"0",%s}' "$T" | json_cas infinity adr41 "Infinity"
+  printf '{"user":0x10,"password":"x","code":"0",%s}' "$T" | json_cas hexa adr41 "nombre hexadécimal"
+  printf '{/* att */%s,%s}' "$B" "$T" | json_cas commentaire adr41 "commentaire"
+  printf '{%s,%s,}' "$B" "$T" | json_cas virgule-finale adr41 "virgule finale"
+  printf "{'user':'attmq','password':'x','code':'0',%s}" "$T" | json_cas guillemets-simples adr41 "guillemets simples"
+  printf '{user:"attmq","password":"x","code":"0",%s}' "$T" | json_cas cle-sans-guillemets adr41 "clé sans guillemets"
+  printf '{%s,%s,"admin":true}' "$B" "$T" | json_cas champ-inconnu regle "champ inconnu (affectation de masse)"
+  printf '{%s,%s,"User":"x"}' "$B" "$T" | json_cas champ-casse adr41 "champ connu, autre casse (User)"
+  printf '{"user":1,"password":"x","code":"0",%s}' "$T" | json_cas type-nombre regle "nombre pour une chaîne"
+  printf '{"user":true,"password":"x","code":"0",%s}' "$T" | json_cas type-booleen regle "booléen pour une chaîne"
+  printf '{"user":["attmq"],"password":"x","code":"0",%s}' "$T" | json_cas type-tableau regle "tableau pour une chaîne"
+  printf '{"user":null,"password":"x","code":"0",%s}' "$T" | json_cas type-null adr41 "null pour une chaîne"
+  printf '{%s,"transport":"att","x":"1"}' "$B" | json_cas type-chaine-nombre structure "\"1\" pour un nombre"
+  for p in __proto__ constructor prototype; do
+    printf '{%s,%s,"%s":{"admin":true}}' "$B" "$T" "$p" | json_cas "prototype.$p" regle "clé $p (premier niveau)"
+  done
+  printf '{%s,%s,"x":{"__proto__":{"admin":true}}}' "$B" "$T" | json_cas prototype.imbrique structure "__proto__ imbriqué"
+  printf '{"user":{"$gt":""},"password":"x","code":"0",%s}' "$T" | json_cas nosql.gt regle "opérateur NoSQL \$gt"
+  printf '{"$where":"1","user":"attmq","password":"x","code":"0",%s}' "$T" | json_cas nosql.where-cle regle "clé \$where"
+  printf '{"user.name":"x",%s,%s}' "$B" "$T" | json_cas cle-point regle "clé avec un point"
+  printf '{"user":"attmq$where","password":"x","code":"0",%s}' "$T" | json_cas nosql.where-valeur adr41 "\$where dans une valeur"
+  printf '{"user":"attmq'"'"' OR 1=1 --","password":"x","code":"0",%s}' "$T" | json_cas sql adr41 "fragment SQL dans le compte"
+  printf '{"user":"attmq<script>alert(1)</script>","password":"x","code":"0",%s}' "$T" | json_cas xss adr41 "<script> dans le compte"
+  printf '{%s,%s}{%s,%s}' "$B" "$T" "$B" "$T" | json_cas apres-racine regle "second objet après la valeur racine"
+  printf '{%s,%s} x' "$B" "$T" | json_cas apres-racine-texte regle "texte après la valeur racine"
+  printf '[{%s,%s}]' "$B" "$T" | json_cas racine-tableau regle "racine tableau"
+  printf '"attmq"' | json_cas racine-chaine regle "racine chaîne"
+  printf '' | json_cas vide regle "corps vide"
+  printf '{"user":"attmq",' | json_cas tronque regle "objet tronqué"
+  # Content-Type (ADR-0041, mise en œuvre § 3) : application/json exact, charset=utf-8 seul toléré.
+  type_cas() { # type_cas <id> <Content-Type> <code attendu> [adr41]
+    local c k
+    if [ -n "$2" ]; then c=$(printf '%s' "$CORPS_NEUTRE" | requete POST "$API_PREFIX/session" -H "Content-Type: $2" --data-binary @-)
+    else c=$(printf '%s' "$CORPS_NEUTRE" | requete POST "$API_PREFIX/session" -H 'Content-Type:' --data-binary @-); fi
+    k=$(code_probleme)
+    if [ "$c" = "$3" ]; then ok "json.type.$1" "« $2 » : $c $k"
+    elif [ "${4:-}" = adr41 ] && [ "$c:$k" = 400:invalid_field ]; then nd "json.type.$1" "« $2 » : accepté (cloisonos#66)"
+    else ko "json.type.$1" "« $2 » : $c $k, attendu $3"; fi
+  }
+  type_cas absent "" 415
+  type_cas texte "text/plain" 415
+  type_cas formulaire "application/x-www-form-urlencoded" 415
+  type_cas multipart "multipart/form-data; boundary=att" 415
+  type_cas jsonp "application/jsonp" 415
+  type_cas json-seq "application/json-seq" 415
+  type_cas text-json "text/json" 415
+  type_cas double "application/json, text/plain" 415
+  type_cas charset-utf8 "application/json; charset=utf-8" 400
+  type_cas charset-latin1 "application/json; charset=iso-8859-1" 415 adr41
+  type_cas parametre "application/json; att=1" 415 adr41
+  disponible json
+fi
+
+# ============================================================================================
+# Famille web : session par cookie, CSRF (A33)
+# ============================================================================================
+if joue web; then
+  step "Famille web : cookie de session et jeton anti-CSRF (A33)"
+  JAR1=$TMP/jar1 JAR2=$TMP/jar2
+  ouvrir_session cookie -c "$JAR1" -H "Origin: https://$MGMT"; c=$SESS_C
+  CSRF1=$(sed -n 's/.*"csrf_token":"\([^"]*\)".*/\1/p' "$TMP/corps"); SECRETS+=("$CSRF1")
+  sc=$(entete set-cookie | tr '[:upper:]' '[:lower:]')
+  if [ "$c" = 201 ] && [ -n "$CSRF1" ] && ! grep -q '"token"' "$TMP/corps"; then ok web.ouverture "201, csrf_token, aucun jeton dans le corps"
+  else ko web.ouverture "$c"; fi
+  : > "$TMP/corps"
+  m=""
+  for a in "^__host-cloison-session=" "; path=/" "; httponly" "; secure" "; samesite=strict" "; max-age=[0-9]+"; do
+    contient "$sc" "$a" || m="$m [$a]"
+  done
+  contient "$sc" "domain=" && m="$m [Domain présent]"
+  ma=$(printf '%s' "$sc" | sed -n 's/.*max-age=\([0-9]*\).*/\1/p')
+  [ "${ma:-99999}" -le 3600 ] || m="$m [Max-Age $ma > 3600]"
+  si web.cookie.attributs "__Host-, Path=/, HttpOnly, Secure, SameSite=Strict, Max-Age $ma, sans Domain" "$m" [ -z "$m" ]
+  ouvrir_session cookie -c "$JAR2" -H "Origin: https://$MGMT"; c=$SESS_C
+  CSRF2=$(sed -n 's/.*"csrf_token":"\([^"]*\)".*/\1/p' "$TMP/corps"); SECRETS+=("$CSRF2"); : > "$TMP/corps"
+  [ "$c" = 201 ] && [ -n "$CSRF2" ] || ko web.ouverture.2 "$c"
+  c=$(requete GET "$API_PREFIX/whoami" -b "$JAR1")
+  if [ "$c" = 200 ] && grep -q '"csrf_token"' "$TMP/corps"; then ok web.whoami "GET par cookie (méthode sûre, sans jeton) : 200, csrf_token rendu"
+  else ko web.whoami "$c"; fi
+  : > "$TMP/corps"
+  c=$(requete DELETE "$API_PREFIX/session" -b "$JAR1"); attendu web.csrf.absent "$c" 403 csrf_failed
+  c=$(requete DELETE "$API_PREFIX/session" -b "$JAR1" -H 'X-CSRF-Token;'); attendu web.csrf.vide "$c" 403 csrf_failed
+  c=$(printf 'X-CSRF-Token: %s\n' "$CSRF2" | requete DELETE "$API_PREFIX/session" -b "$JAR1" -H @-)
+  attendu web.csrf.autre-session "$c" 403 csrf_failed
+  alt=${CSRF1%?}; [ "${CSRF1: -1}" = A ] && alt="${alt}B" || alt="${alt}A"
+  c=$(printf 'X-CSRF-Token: %s\n' "$alt" | requete DELETE "$API_PREFIX/session" -b "$JAR1" -H @-)
+  attendu web.csrf.altere "$c" 403 csrf_failed
+  c=$(printf 'X-CSRF-Token: %s\n' "${CSRF1,,}" | requete DELETE "$API_PREFIX/session" -b "$JAR1" -H @-)
+  if [ "${CSRF1,,}" = "$CSRF1" ]; then nd web.csrf.casse "jeton déjà en minuscules"; else attendu web.csrf.casse "$c" 403 csrf_failed; fi
+  c=$(printf 'X-CSRF-Token: %s\n' "$CSRF1" | requete DELETE "$API_PREFIX/session" -b "$JAR1" -H @- -H 'X-HTTP-Method-Override: GET')
+  # La requête ci-dessus a fermé la session 1 si elle a été prise pour un DELETE (attendu).
+  if [ "$c" = 204 ]; then ok web.fermeture "DELETE avec le bon jeton : 204 (X-HTTP-Method-Override ignoré)"
+  else ko web.fermeture "DELETE avec le bon jeton : $c"; fi
+  c=$(requete GET "$API_PREFIX/whoami" -b "$JAR1")
+  sc=$(entete set-cookie | tr '[:upper:]' '[:lower:]')
+  if [ "$c" = 401 ] && probleme invalid_token && contient "$sc" 'max-age=0'; then ok web.cookie.revoque "cookie d'une session fermée : 401 invalid_token, cookie effacé"
+  else ko web.cookie.revoque "$c $(code_probleme), Set-Cookie « $sc »"; fi
+  c=$(requete GET "$API_PREFIX/whoami" -b "__Host-cloison-session=att$(od -An -N24 -tx1 /dev/urandom | tr -d ' \n')")
+  sc=$(entete set-cookie | tr '[:upper:]' '[:lower:]')
+  if [ "$c" = 401 ] && probleme invalid_token && contient "$sc" 'max-age=0'; then ok web.cookie.inconnu "cookie inconnu : 401 invalid_token, cookie effacé"
+  else ko web.cookie.inconnu "$c, Set-Cookie « $sc »"; fi
+  v2=$(awk '$6 == "__Host-cloison-session" { print $7 }' "$JAR2")
+  c=$(printf 'Cookie: cloison-session=%s\n' "$v2" | requete GET "$API_PREFIX/whoami" -H @-)
+  attendu web.cookie.nom "$c" 401 unauthenticated
+  # Authorization prioritaire : présent, lui seul compte (cookie valable ignoré).
+  c=$(requete GET "$API_PREFIX/whoami" -b "$JAR2" -H 'Authorization: Bearer att-jeton-faux')
+  attendu web.authorization.faux "$c" 401 invalid_token
+  c=$(requete GET "$API_PREFIX/whoami" -b "$JAR2" -H 'Authorization: Basic YXR0OmF0dA==')
+  attendu web.authorization.basic "$c" 401 unauthenticated
+  c=$(avec "$TOK" GET "$API_PREFIX/whoami" -b "$JAR2")
+  if [ "$c" = 200 ] && ! grep -q '"csrf_token"' "$TMP/corps"; then ok web.authorization.prioritaire "jeton Bearer et cookie : session du jeton (pas de csrf_token)"
+  else ko web.authorization.prioritaire "$c"; fi
+  # CORS : aucune autorisation pour une autre origine.
+  c=$(requete OPTIONS "$API_PREFIX/session" -H 'Origin: https://att-autre.example' \
+    -H 'Access-Control-Request-Method: POST' -H 'Access-Control-Request-Headers: content-type')
+  if grep -qi '^access-control-allow' "$TMP/h"; then ko web.cors.preflight "$c avec $(grep -i '^access-control-allow' "$TMP/h" | tr -d '\r' | head -1)"
+  else ok web.cors.preflight "requête préliminaire d'une autre origine : $c, aucun Access-Control-Allow-*"; fi
+  c=$(printf '%s' "$CORPS_NEUTRE" | requete POST "$API_PREFIX/session" -H 'Origin: https://att-autre.example' -H 'Content-Type: text/plain' --data-binary @-)
+  if [ "$c" = 415 ] && ! grep -qi '^access-control-allow' "$TMP/h"; then ok web.cors.formulaire "ouverture forgée (text/plain, autre origine) : 415, sans CORS"
+  else ko web.cors.formulaire "$c"; fi
+  c=$(requete GET "$API_PREFIX/whoami" -b "$JAR2" -H 'Origin: https://att-autre.example')
+  if grep -qi '^access-control-allow' "$TMP/h"; then ko web.cors.lecture "réponse lisible par une autre origine"
+  else ok web.cors.lecture "whoami par cookie depuis une autre origine : $c, aucun Access-Control-Allow-* (csrf_token illisible)"; fi
+  c=$(printf 'X-CSRF-Token: %s\n' "$CSRF2" | requete DELETE "$API_PREFIX/session" -b "$JAR2" -H @-)
+  attendu web.fermeture.2 "$c" 204
+  CSRF1="" CSRF2="" v2=""
+  for j in "$JAR1" "$JAR2"; do [ -f "$j" ] && shred -u "$j"; done
+  disponible web
+fi
+
+# ============================================================================================
+# Famille robustesse : rafales, connexions muettes, plafond du relais, envoi lent
+# ============================================================================================
+if joue robustesse; then
+  step "Famille robustesse : rafales, connexions simultanées, envoi lent"
+  if outil_dispo; then
+    rafale() { # rafale <id> <statuts attendus (ERE sur la liste)> [options] ; jeton éventuel sur l'entrée
+      local id=$1 attendu_s=$2; shift 2
+      "$OUTILBIN" rafale -adresse "127.0.0.1:$HP" -nom "$MGMT" -racine "$RACINE" "$@" > "$TMP/rafale" 2>&1 || true
+      local s; s=$(grep -o 'statuts=[^ ]*' "$TMP/rafale" | cut -d= -f2 || true)
+      if contient "$s" "^($attendu_s)\$"; then ok "$id" "$(sed 's/^resultat //' "$TMP/rafale")"
+      else ko "$id" "$(head -c 300 "$TMP/rafale")"; fi
+    }
+    printf 'Bearer %s\n' "$TOK" | rafale robustesse.rafale.status '200:400' -n 400 -c 16 -autorisation-stdin
+    printf 'Bearer %s\n' "$TOK" | rafale robustesse.rafale.neuves '200:150' -n 150 -c 16 -neuves -autorisation-stdin
+    rafale robustesse.rafale.sans-session '401:300' -n 300 -c 24 -chemin "$API_PREFIX/status"
+    rafale robustesse.rafale.web '200:200' -n 200 -c 16 -chemin /
+    rafale robustesse.rafale.inconnue '404:200' -n 200 -c 16 -chemin "$API_PREFIX/att-inconnue"
+    muettes() { # muettes <id> <max_ms> <options>
+      local id=$1 mx=$2; shift 2
+      "$OUTILBIN" muettes -adresse "127.0.0.1:$HP" -nom "$MGMT" -racine "$RACINE" "$@" > "$TMP/muettes" 2>&1 || true
+      local r m; r=$(grep -o 'restantes=[0-9]*' "$TMP/muettes" | cut -d= -f2 || true) m=$(grep -o 'max_ms=[0-9]*' "$TMP/muettes" | cut -d= -f2 || true)
+      if [ "${r:-1}" = 0 ] && [ "${m:-999999}" -le "$mx" ]; then ok "$id" "$(sed 's/^resultat //' "$TMP/muettes")"
+      else ko "$id" "$(head -c 300 "$TMP/muettes")"; fi
+    }
+    # Connexions muettes : fermées par l'API dans un délai borné (poignée de main TLS, puis
+    # ReadHeaderTimeout de 5 s ; bornées ici à 20 s, en deçà de l'inactivité du relais, 2 min).
+    muettes robustesse.muettes.tcp 20000 -n 16 -duree 30s
+    muettes robustesse.muettes.tls 9000 -n 16 -duree 20s -tls
+    # Au-delà du plafond par origine du relais : refus jugé hors ligne (relay.rejected).
+    muettes robustesse.relais.plafond 20000 -n $((RELAIS_PAR_ORIGINE + 16)) -duree 30s
+    c=$(avec "$TOK" GET "$API_PREFIX/status")
+    si robustesse.apres-muettes "status 200 juste après $((RELAIS_PAR_ORIGINE + 16)) connexions muettes" "$c" [ "$c" = 200 ]
+    # Envoi lent : en-têtes (slowloris), puis corps.
+    printf 'POST %s/session HTTP/1.1\r\nHost: %s\r\nX-Att: %s\r\n' "$API_PREFIX" "$MGMT" "$(printf 'a%.0s' $(seq 200))" |
+      outil_brut -morceau 1 -pause 500ms -attente 30s
+    d=$(brut_val duree_ms) f=$(brut_val fin)
+    if contient "$f" 'fermee|eof|erreur' && [ "${d:-99999}" -le 8000 ]; then ok robustesse.lent.entetes "en-têtes à 2 octets/s : connexion fermée après $d ms ($f)"
+    else ko robustesse.lent.entetes "$(head -1 "$TMP/brut")"; fi
+    { printf 'POST %s/session HTTP/1.1\r\nHost: %s\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n' \
+        "$API_PREFIX" "$MGMT" $(( ${#CORPS_NEUTRE} + 100 )); printf '%s' "$CORPS_NEUTRE"; zeros 100; } |
+      outil_brut -morceau 4 -pause 500ms -attente 40s
+    d=$(brut_val duree_ms) f=$(brut_val fin) s=$(brut_val statut)
+    if contient "$f" 'fermee|eof|erreur' && [ "${d:-99999}" -le 14000 ] && ! contient "$s" '^5'; then ok robustesse.lent.corps "corps à 8 octets/s : $s, fermée après $d ms"
+    else ko robustesse.lent.corps "$(head -1 "$TMP/brut")"; fi
+    # Requêtes en file sur une connexion (pipelining) : une réponse par requête, dans l'ordre.
+    { for i in $(seq 49); do printf 'GET %s/status HTTP/1.1\r\nHost: %s\r\n\r\n' "$API_PREFIX" "$MGMT"; done
+      printf 'GET %s/status HTTP/1.1\r\nHost: %s\r\nConnection: close\r\n\r\n' "$API_PREFIX" "$MGMT"; } |
+      outil_brut -attente 30s -sortie 0
+    n=$(brut_val reponses)
+    si robustesse.file "50 requêtes en file : $n réponses" "$(head -1 "$TMP/brut")" [ "$n" = 50 ]
+    # Ligne de requête et en-têtes malformés : 400, jamais de 5xx.
+    mal=""
+    for r in 'GET' 'GET /api/v0/status' 'GET /api/v0/status HTTP/9.9' 'GET\t/\tHTTP/1.1' 'GET /api/v0/status HTTP/1.1\r\nHost: a\r\nHost: b' \
+        'GET /api/v0/status HTTP/1.1\r\nHost: a\r\n Repli: x' 'GET /api/v0/status HTTP/1.1\r\nHost: a\r\nX-Att\x01: x' \
+        'GET /api/v0/status HTTP/1.1\r\nHost: a\r\nX-Att: \x00'; do
+      # shellcheck disable=SC2059  # séquences d'échappement voulues dans la requête
+      printf "$r"'\r\nConnection: close\r\n\r\n' | outil_brut -attente 15s
+      s=$(brut_val statut)
+      case "$s" in 4*|505|-) ;; *) mal="$mal [$r]:$s" ;; esac
+    done
+    si robustesse.malformees "8 requêtes malformées : 4xx (505 pour HTTP/9.9) ou fermeture" "$mal" [ -z "$mal" ]
+  else
+    nd robustesse.outil "attaque-api-outil absent (--outil) : rafales, connexions muettes, envoi lent"
+  fi
+  disponible robustesse
+fi
+
+# ============================================================================================
+# Famille auth : indistinction, jetons, limites de débit
+# ============================================================================================
+if joue auth; then
+  step "Famille auth : réponses indistinctes, jetons, code de secours, limites de débit"
+  ouvrir_session; c=$SESS_C
+  TOK1=$(jeton_de); : > "$TMP/corps"; SECRETS+=("$TOK1")
+  [ "$c" = 201 ] && TOK=$TOK1
+  # Jetons : invalide, malformé, trop long ; durée annoncée.
+  c=$(requete GET "$API_PREFIX/whoami" -H "Authorization: Bearer att$(od -An -N32 -tx1 /dev/urandom | tr -d ' \n')")
+  if [ "$c" = 401 ] && probleme invalid_token && contient "$(entete www-authenticate)" 'error="invalid_token"'; then
+    ok auth.jeton.invalide "401 invalid_token, WWW-Authenticate error=\"invalid_token\""
+  else ko auth.jeton.invalide "$c $(code_probleme)"; fi
+  mal=""
+  for a in 'Bearer' 'Bearer ' 'Bearer  x' 'Token x' "Bearer $(printf 'a%.0s' $(seq 4000))"; do
+    c=$(requete GET "$API_PREFIX/whoami" -H "Authorization: $a"); case "$c" in 401|431) ;; *) mal="$mal [${a:0:12}]:$c" ;; esac
+  done
+  c=$(printf 'Authorization: Bearer  %s\n' "$TOK" | requete GET "$API_PREFIX/whoami" -H @-); [ "$c" = 401 ] || mal="$mal [jeton précédé d'un espace]:$c"
+  c=$(printf 'Authorization: Bearer %sx\n' "$TOK" | requete GET "$API_PREFIX/whoami" -H @-); [ "$c" = 401 ] || mal="$mal [jeton prolongé]:$c"
+  c=$(printf 'Authorization: Bearer %s\n' "${TOK%?}" | requete GET "$API_PREFIX/whoami" -H @-); [ "$c" = 401 ] || mal="$mal [jeton tronqué]:$c"
+  si auth.jeton.malforme "Bearer vide, double espace, autre schéma, 4 000 caractères, jeton tronqué ou prolongé : 401 ou 431" "$mal" [ -z "$mal" ]
+  c=$(avec "$TOK" GET "$API_PREFIX/whoami")
+  ex=$(sed -n 's/.*"expires_at":"\([^"]*\)".*/\1/p' "$TMP/corps")
+  r=$(( $(date -d "$ex" +%s 2>/dev/null || echo 0) - $(date +%s) ))
+  if [ "$c" = 200 ] && [ "$r" -gt 0 ] && [ "$r" -le "$TTL_SESSION" ]; then ok auth.jeton.duree "expires_at dans $r s (≤ $TTL_SESSION)"
+  else ko auth.jeton.duree "$c, expires_at « $ex » ($r s)"; fi
+
+  # Échecs de motifs différents : même statut, même corps, mêmes en-têtes (hors Date), délai
+  # plancher. Chacun compte dans la fenêtre de l'origine (10.0.3.2).
+  ECHECS=0 T_O1=0
+  declare -A ECH_MS=()
+  echec() { # echec <motif> : corps sur l'entrée ; 401 attendu, corps et en-têtes gardés
+    local c; c=$(requete POST "$API_PREFIX/session" -H "$JSON" --data-binary @-)
+    ECHECS=$((ECHECS + 1)); [ "$T_O1" != 0 ] || T_O1=$(date +%s)
+    ECH_MS[$1]=$(duree)
+    cp "$TMP/corps" "$TMP/ech-corps-$1"
+    tr -d '\r' < "$TMP/h" | grep -vi '^date:' | sort > "$TMP/ech-h-$1"
+    echo "$c" > "$TMP/ech-c-$1"
+  }
+  printf '{"user":"att-inconnu","password":"x","code":"000000"}' | echec inconnu
+  printf '{"user":"%s","password":"att-faux","code":"000000"}' "$ADMIN" | echec phrase
+  t=$(totp "$AGRAINE"); t=$(printf '%06d' $(( (10#$t + 1) % 1000000 )))
+  printf '{"user":"%s","password":"%s","code":"%s"}' "$ADMIN" "$APHRASE" "$t" | echec totp
+  printf '{"user":"%s","password":"%s","code":"%s"}' "$PC_COMPTE" "$PHRASE" "$(totp "$GRAINE")" | echec compte-initial
+  # Code de secours : accepté une fois (201), puis refusé, même autrement écrit.
+  [ "${#ASECOURS[@]}" -gt 0 ] || die "aucun code de secours du compte d'administration"
+  k=$(( $(od -An -N1 -tu1 /dev/urandom) % ${#ASECOURS[@]} ))
+  CS=${ASECOURS[$k]// /}
+  c=$(printf '{"user":"%s","password":"%s","code":"%s"}' "$ADMIN" "$APHRASE" "$CS" | requete POST "$API_PREFIX/session" -H "$JSON" --data-binary @-)
+  TOKS=$(jeton_de); SECRETS+=("$TOKS")
+  if [ "$c" = 201 ] && grep -q '"second_factor":"recovery"' "$TMP/corps"; then
+    ok auth.secours.usage "code de secours n° $((k + 1)) : 201, second_factor recovery, $(sed -n 's/.*"recovery_codes_left":\([0-9]*\).*/\1/p' "$TMP/corps") restants"
+  else nd auth.secours.usage "code de secours n° $((k + 1)) : $c (déjà consommé par un passage précédent ?)"; fi
+  : > "$TMP/corps"
+  printf '{"user":"%s","password":"%s","code":"%s"}' "$ADMIN" "$APHRASE" "$CS" | echec secours-rejoue
+  printf '{"user":"%s","password":"%s","code":"%s"}' "$ADMIN" "$APHRASE" "${ASECOURS[$k]^^}" | echec secours-variante
+  CS=""
+  # Injection dans le journal (fin de ligne) et dans le protocole de cloison-authd (octet nul :
+  # champs décalés, origine forgée) : refusées comme un échec ordinaire.
+  printf '{"user":"att-journal\\nDec 27 00:00:00 att cloison-apid[1]: event=session.opened user=att-forge origin=192.0.2.7","password":"x","code":"000000"}' | echec journal
+  printf '{"user":"%s\\u0000x\\u0000000000\\u0000192.0.2.8","password":"x","code":"000000"}' "$ADMIN" | echec nul
+  ref=inconnu mal="" lent=""
+  for m in "${!ECH_MS[@]}"; do
+    [ "$(cat "$TMP/ech-c-$m")" = 401 ] || mal="$mal $m:$(cat "$TMP/ech-c-$m")"
+    cmp -s "$TMP/ech-corps-$m" "$TMP/ech-corps-$ref" || mal="$mal $m:corps"
+    cmp -s "$TMP/ech-h-$m" "$TMP/ech-h-$ref" || mal="$mal $m:en-têtes"
+    [ "${ECH_MS[$m]}" -ge "$PLANCHER_MS" ] || lent="$lent $m:${ECH_MS[$m]}ms"
+  done
+  mn=$(printf '%s\n' "${ECH_MS[@]}" | sort -n | head -1) mx=$(printf '%s\n' "${ECH_MS[@]}" | sort -n | tail -1)
+  probs=$(cat "$TMP/ech-corps-$ref")
+  if [ -z "$mal" ] && contient "$probs" '"code":"authentication_failed"'; then
+    ok auth.indistinct.corps "${#ECH_MS[@]} motifs (inconnu, phrase, TOTP, compte initial, secours rejoué et réécrit, injections) : 401 authentication_failed, corps et en-têtes identiques"
+  else ko auth.indistinct.corps "écarts :$mal"; fi
+  si auth.indistinct.plancher "toutes ≥ $PLANCHER_MS ms ($mn à $mx ms)" "sous le plancher :$lent" [ -z "$lent" ]
+  si auth.indistinct.delai "écart de $((mx - mn)) ms entre motifs (≤ $ECART_MS)" "écart de $((mx - mn)) ms ($(for m in "${!ECH_MS[@]}"; do printf '%s:%s ' "$m" "${ECH_MS[$m]}"; done))" [ $((mx - mn)) -le "$ECART_MS" ]
+  eq auth.compte-initial "$(cat "$TMP/ech-c-compte-initial")" 401
+  eq auth.secours.rejeu "$(cat "$TMP/ech-c-secours-rejoue") $(cat "$TMP/ech-c-secours-variante")" "401 401"
+  # Jeton révoqué : la session du code de secours, fermée, puis réutilisée.
+  if [ -n "$TOKS" ]; then
+    c=$(avec "$TOKS" DELETE "$API_PREFIX/session")
+    c2=$(avec "$TOKS" GET "$API_PREFIX/whoami")
+    if [ "$c" = 204 ] && [ "$c2" = 401 ] && probleme invalid_token; then ok auth.jeton.revoque "DELETE 204, puis 401 invalid_token"
+    else ko auth.jeton.revoque "DELETE $c, réutilisation $c2"; fi
+    c=$(avec "$TOKS" DELETE "$API_PREFIX/session")
+    attendu auth.jeton.revoque.double "$c" 401 invalid_token
+  else nd auth.jeton.revoque "aucune session ouverte par code de secours"; fi
+  TOKS=""
+
+  # Limite par compte, isolée de celle de l'origine : un compte inventé reçoit un échec dans la
+  # première fenêtre de l'origine, puis neuf dans la suivante (l'origine reste sous sa limite).
+  CIBLE=att-cible-$(od -An -N3 -tx1 /dev/urandom | tr -d ' \n')
+  essai_cible() { printf '{"user":"%s","password":"x","code":"000000"}' "$1" | requete POST "$API_PREFIX/session" -H "$JSON" --data-binary @-; }
+  # Premier échec du compte une minute après le début de la fenêtre de l'origine : la fenêtre du
+  # compte survit ainsi d'une minute à celle de l'origine.
+  while [ "$(date +%s)" -lt $(( T_O1 + 60 )) ]; do sleep 2; done
+  c=$(essai_cible "$CIBLE"); ECHECS=$((ECHECS + 1))
+  echo "   $ECHECS échecs dans la fenêtre de l'origine ouverte à +$(( T_O1 - T0 )) s ; attente de sa fin"
+  disponible auth.fenetre1
+  while [ "$(date +%s)" -lt $(( T_O1 + FENETRE + 3 )) ]; do sleep 5; done
+  mal=""
+  for i in $(seq $((LIMITE - 1))); do
+    c=$(essai_cible "$CIBLE"); [ "$c" = 401 ] || mal="$mal essai$((i + 1)):$c"
+  done
+  c=$(essai_cible "$CIBLE"); ra=$(entete retry-after); t=$(duree)
+  cp "$TMP/corps" "$TMP/429-compte"
+  if [ -z "$mal" ] && [ "$c" = 429 ] && probleme too_many_attempts && contient "$ra" '^[0-9]+$' && [ "$ra" -ge 1 ] && [ "$ra" -le "$FENETRE" ]; then
+    ok auth.limite.compte "11e essai du compte (origine à 9 échecs dans sa fenêtre) : 429 too_many_attempts, Retry-After $ra s, en $t ms"
+  else ko auth.limite.compte "essais 2 à 10 :${mal:- 401} ; 11e : $c, Retry-After « $ra »"; fi
+  # Requêtes simultanées (origine à 9 échecs) : la limite tient-elle sous la concurrence ?
+  if outil_dispo; then
+    "$OUTILBIN" rafale -adresse "127.0.0.1:$HP" -nom "$MGMT" -racine "$RACINE" -methode POST -chemin "$API_PREFIX/session" \
+      -corps '{"user":"att-simultane","password":"x","code":"000000"}' -n 20 -c 20 > "$TMP/rafale" 2>&1 || true
+    s=$(grep -o 'statuts=[^ ]*' "$TMP/rafale" | cut -d= -f2 || true)
+    n401=$(printf '%s' "$s" | tr ',' '\n' | sed -n 's/^401://p'); n401=${n401:-0}
+    if [ "$n401" -ge 1 ] && [ "$n401" -le 1 ]; then ok auth.limite.simultanees "20 échecs simultanés, origine à 9 : $s (un seul vérifié)"
+    elif [ "$n401" = 0 ]; then ko auth.limite.simultanees "20 échecs simultanés : $s (aucun vérifié : un autre compte est bloqué par le compte ?)"
+    else ko auth.limite.simultanees "20 échecs simultanés, origine à 9 échecs sur $LIMITE : $s, soit $n401 vérifiés par cloison-authd ; au plus 1 attendu"; fi
+  else
+    c=$(essai_cible att-autre); attendu auth.limite.autre-compte "$c" 401 authentication_failed
+    nd auth.limite.simultanees "attaque-api-outil absent (--outil)"
+  fi
+  c=$(essai_cible att-origine-$RANDOM); ra=$(entete retry-after)
+  cp "$TMP/corps" "$TMP/429-origine"
+  if [ "$c" = 429 ] && probleme too_many_attempts && contient "$ra" '^[0-9]+$'; then ok auth.limite.origine "compte neuf, origine à $LIMITE échecs ou plus : 429, Retry-After $ra s"
+  else ko auth.limite.origine "$c, Retry-After « $ra »"; fi
+  c=$(printf '{"user":"%s","password":"%s","code":"%s"}' "$ADMIN" "$APHRASE" "000000" | requete POST "$API_PREFIX/session" -H "$JSON" --data-binary @-)
+  attendu auth.limite.origine.admin "$c" 429 too_many_attempts
+  if cmp -s "$TMP/429-compte" "$TMP/429-origine"; then ok auth.limite.indistinct "429 identiques, par compte ou par origine"
+  else ko auth.limite.indistinct "corps des 429 différents"; fi
+  c=$(avec "$TOK" GET "$API_PREFIX/status")
+  si auth.limite.session-ouverte "origine bloquée : une session déjà ouverte reste servie (status 200)" "$c" [ "$c" = 200 ]
+  # Levée du blocage à l'échéance annoncée.
+  echo "   attente de la levée du blocage (Retry-After $ra s)"
+  sleep $(( ${ra:-300} + 2 ))
+  ouvrir_session; c=$SESS_C
+  TOK2=$(jeton_de); : > "$TMP/corps"; SECRETS+=("$TOK2")
+  si auth.limite.levee "session ouverte après Retry-After : 201" "$c" [ "$c" = 201 ]
+  [ -n "$TOK2" ] && TOK=$TOK2
+  # Jeton expiré : la session témoin, au-delà de sa durée.
+  r=$(( T_TOK0 + TTL_SESSION + 5 - $(date +%s) ))
+  [ "$r" -le 0 ] || [ "$r" -gt 300 ] || { echo "   attente de l'expiration de la session témoin ($r s)"; sleep "$r"; }
+  if [ $(( $(date +%s) - T_TOK0 )) -ge $(( TTL_SESSION + 5 )) ]; then
+    c=$(avec "$TOK0" GET "$API_PREFIX/whoami"); attendu auth.jeton.expire "$c" 401 invalid_token
+  else nd auth.jeton.expire "session témoin encore valable ($(( $(date +%s) - T_TOK0 )) s sur $TTL_SESSION)"; fi
+  disponible auth
+fi
+
+# Type des erreurs RFC 9457 (arbitrage #46) : about:blank pour les erreurs génériques seulement,
+# type URI propre au code (terminé par le code) pour les autres. Jugé sur le code.
+step "Type des erreurs RFC 9457 rencontrées"
+if [ -s "$TMP/types" ]; then
+  while read -r k ty; do
+    case " $PROBLEMES_GENERIQUES " in
+      *" $k "*) if [ "$ty" = about:blank ]; then ok "tls.probleme.$k" "type about:blank (générique)"; else ko "tls.probleme.$k" "type « $ty », attendu about:blank"; fi ;;
+      *) case "$ty" in
+           https://*/"$k") ok "tls.probleme.$k" "type $ty" ;;
+           about:blank) nd "tls.probleme.$k" "type about:blank : type URI propre au code pas encore dans l'image (#46, révision)" ;;
+           *) ko "tls.probleme.$k" "type « $ty », attendu https://…/$k" ;;
+         esac ;;
+    esac
+  done < <(sort -u "$TMP/types" | awk '!vu[$1]++')
+fi
+
+# Fermeture des sessions ouvertes.
+for t in "$TOK1" "$TOK2"; do [ -n "$t" ] && avec "$t" DELETE "$API_PREFIX/session" >/dev/null; done
+TOK="" TOK0="" TOK1="" TOK2=""
+PHRASE="" GRAINE="" APHRASE="" AGRAINE="" ASECOURS=()
+
+# ============================================================================================
+# Examen hors ligne : démarrages des démons, plantages, journal, audit des refus
+# ============================================================================================
+step "Arrêt ACPI de $VM et examen hors ligne (journaux de l'instance)"
+s=$(lab stop "$VM")
+eq hors.arret "$s" "arrêtée"
+i=0
+until outil 'doas true && ! pgrep -f "[n]uageinit" >/dev/null' </dev/null; do
+  i=$((i + 1)); [ "$i" -lt 60 ] || die "$OUTIL injoignable après 10 min"; sleep 10
+done
+lab attach "$OUTIL" "$D/disk.qcow2" copie >/dev/null
+sleep 3
+EXIGES="session.opened session.closed"
+joue web && EXIGES="$EXIGES session.csrf_refused"
+ROB=0; joue robustesse && ROB=1
+joue auth && EXIGES="$EXIGES session.refused session.limited session.limited.*key=user session.limited.*key=origin"
+{
+  printf 'CIBLE=%s\nEXIGES=%s\nROB=%s\nPLAFOND_ORIGINE=%s\n' "'${CIBLE:-}'" "'$EXIGES'" "$ROB" "$RELAIS_PAR_ORIGINE"
+  cat <<'EOF'
+set -u
+r() { echo "R|$1|$2|$3"; }
+dev=""
+for d in $(sysctl -n kern.disks); do [ "$(diskinfo -s "$d" 2>/dev/null)" = copie ] && dev=$d; done
+[ -n "$dev" ] || { r hors.disque échoué "disque introuvable"; exit 0; }
+p=$(gpart show -p "$dev" | awk '$4 == "freebsd-zfs" { print $3 }')
+id=$(zpool import -d "/dev/$p" 2>/dev/null | awk '$1 == "id:" { print $2 }')
+zpool import -f -o readonly=on -N -R /mnt/copie -t -d "/dev/$p" "$id" attcopie || { r hors.disque échoué "import refusé"; exit 0; }
+zfs mount attcopie/ROOT/default
+zfs list -H -o name -r attcopie | while read -r ds; do [ "$(zfs get -H -o value canmount "$ds")" = on ] && zfs mount "$ds" 2>/dev/null; done
+L=/mnt/copie/var/log
+M=$(cat $L/messages* 2>/dev/null) A=$(cat $L/auth.log* 2>/dev/null)
+boots=$(echo "$M" | grep -c 'kernel boot file is')
+apid=$(echo "$A" | grep -c 'event=api.started')
+relayd=$(echo "$A" | grep -c 'event=relay.started')
+authd=$(echo "$A" | grep -a 'cloison-authd' | grep -c 'prêt sur')
+if [ "$boots" -ge 1 ] && [ "$apid" = "$boots" ] && [ "$relayd" = "$boots" ] && [ "$authd" = "$boots" ]; then
+  r hors.demarrages réussi "$boots démarrage(s) du système : cloison-apid $apid, cloison-relayd $relayd, cloison-authd $authd"
+else r hors.demarrages échoué "$boots démarrage(s) du système : cloison-apid $apid, cloison-relayd $relayd, cloison-authd $authd"; fi
+pl=$(printf '%s\n%s\n' "$M" "$A" | grep -aE 'panic:|fatal error:|SIGSEGV|exited on signal|core dumped|goroutine [0-9]+ \[|runtime error' | head -3 | cut -c1-200 | tr '\n' ';')
+[ -z "$pl" ] && r hors.plantages réussi "aucun panic, aucune erreur fatale, aucun signal" || r hors.plantages échoué "$pl"
+fg=$(echo "$A" | grep -a 'user=att-forge' | grep -av 'att-journal')
+[ -z "$fg" ] && r hors.journal.injection réussi "aucune ligne forgée (fin de ligne échappée)" || r hors.journal.injection échoué "$(echo "$fg" | head -1 | cut -c1-200)"
+og=$(printf '%s\n%s\n' "$M" "$A" | grep -aE 'origin=192\.0\.2\.|depuis 192\.0\.2\.|origine 192\.0\.2\.' | head -2 | cut -c1-200 | tr '\n' ';')
+[ -z "$og" ] && r hors.origine.forgee réussi "aucune origine forgée (PROXY v2, octet nul) dans les journaux" || r hors.origine.forgee échoué "$og"
+echo "$A" | grep -a 'cloison-authd' | grep -q 'depuis 10.0.3.2' && r hors.origine.relais réussi "cloison-authd voit l'origine 10.0.3.2 (relais)" ||
+  r hors.origine.relais échoué "origine du relais absente du journal de cloison-authd"
+ev=""
+for e in $EXIGES; do
+  n=$(echo "$A" | grep -acE "event=$e")
+  ev="$ev $e:$n"
+  [ "$n" -gt 0 ] || miss="${miss:-} $e"
+done
+[ -z "${miss:-}" ] && r hors.audit réussi "refus audités avec une cause stable :$ev" || r hors.audit échoué "absents :$miss ;$ev"
+if [ -z "$CIBLE" ]; then r hors.audit.compte "non disponible" "famille auth non jouée"
+elif echo "$A" | grep -a 'event=session.limited' | grep -q "user=$CIBLE"; then r hors.audit.compte réussi "session.limited du compte $CIBLE"
+else r hors.audit.compte échoué "aucun session.limited pour $CIBLE"; fi
+# Plafond du relais par origine (cloison-relayd) : refus comptés par motif, journalisés par lots.
+rj=$(echo "$A" | grep -a 'event=relay.rejected' | grep -o 'per_origin=[0-9]*' | cut -d= -f2 | awk '{ n += $1 } END { print n + 0 }')
+if [ "$ROB" = 1 ]; then
+  if [ "$rj" -gt 0 ]; then r hors.relais.plafond réussi "$rj connexion(s) refusée(s) par cloison-relayd au-delà de $PLAFOND_ORIGINE par origine (relay.rejected per_origin)"
+  else r hors.relais.plafond échoué "aucun refus per_origin journalisé par cloison-relayd, malgré $((PLAFOND_ORIGINE + 16)) connexions simultanées d'une même origine ; $(echo "$A" | grep -a 'event=relay.' | sed 's/^.*event=/event=/' | tail -2 | tr '\n' ';')"; fi
+fi
+zpool export -f attcopie
+EOF
+} > "$TMP/hors-ligne.sh"
+outil 'doas sh -s' < "$TMP/hors-ligne.sh" > "$TMP/hors-ligne.out" || true
+lab detach "$OUTIL" copie >/dev/null
+grep -q '^R|' "$TMP/hors-ligne.out" || ko hors.examen "examen sans résultat : $(head -c 300 "$TMP/hors-ligne.out")"
+while IFS='|' read -r _ id etat det; do res "$id" "$etat" "$det"; done < <(grep '^R|' "$TMP/hors-ligne.out")
+if [ -z "$INSTANCE" ]; then
+  if [ -f "$QCOW" ]; then eq hors.export.intact "$(sha256sum "$QCOW" | cut -c1-64)" "$H0"
+  else ko hors.export.intact "export disparu pendant le jeu : $QCOW"; fi
+fi
+
+# Rapport --------------------------------------------------------------------------------------
+NB_OK=0 NB_KO=0 NB_ND=0
+declare -A F_OK=() F_KO=() F_ND=()
+{
+  echo "Jeu d'attaques de l'API (lab#19, ADR-0038) : $NAME"
+  echo "date : $(date -u +%Y-%m-%dT%H:%M:%SZ) ; durée : $(( $(date +%s) - T0 )) s"
+  [ -n "$INSTANCE" ] && echo "instance existante : $INSTANCE" || echo "export : $EXP ; instance neuve $VM ($HOTE)"
+  echo "racine de l'appliance : $RFP ; familles : $FAMILLES"
+  echo "outil : ${OUTILBIN:+$(basename "$OUTILBIN") ($(sha256sum "$OUTILBIN" | cut -c1-16))}${OUTILBIN:-absent}"
+  echo "limites de débit : origine unique du banc (10.0.3.2) ; avant la famille auth, aucun identifiant faux"
+  echo "  n'atteint cloison-authd (transport invalide, refusé avant le compteur) ; auth attend la fin de"
+  echo "  la fenêtre de l'origine ($FENETRE s) pour isoler la limite par compte, puis la levée du blocage."
+  echo
+  for k in "${!R_ID[@]}"; do
+    printf '%-15s %-34s %s\n' "${R_ETAT[$k]}" "${R_ID[$k]}" "${R_DET[$k]}"
+    f=${R_ID[$k]%%.*}
+    case "${R_ETAT[$k]}" in
+      réussi) NB_OK=$((NB_OK + 1)); F_OK[$f]=$(( ${F_OK[$f]:-0} + 1 )) ;;
+      échoué) NB_KO=$((NB_KO + 1)); F_KO[$f]=$(( ${F_KO[$f]:-0} + 1 )) ;;
+      *) NB_ND=$((NB_ND + 1)); F_ND[$f]=$(( ${F_ND[$f]:-0} + 1 )) ;;
+    esac
+  done
+  echo
+  printf '%-12s %8s %8s %16s\n' famille réussis échoués "non disponibles"
+  for f in $(printf '%s\n' "${R_ID[@]}" | cut -d. -f1 | awk '!vu[$0]++'); do
+    printf '%-12s %8s %8s %16s\n' "$f" "${F_OK[$f]:-0}" "${F_KO[$f]:-0}" "${F_ND[$f]:-0}"
+  done
+  echo
+  echo "réussis : $NB_OK ; échoués : $NB_KO ; non disponibles : $NB_ND"
+} > "$OUT/rapport.txt"
+step "Rapport"
+cat "$OUT/rapport.txt"
+echo "rapport : $OUT"
+[ "$NB_KO" = 0 ]
