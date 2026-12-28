@@ -150,10 +150,9 @@ faits relevés par l'instance (comme `cloison-secretd`) :
   interdite est **contenue** (refusée par pf — `EACCES` —, en délai, ou sans route) : vers `mgmt`
   directement et par le lien (`v4` et `v6`), vers le WAN en TCP et en UDP (l'erreur d'écriture est
   remontée), et l'usurpation d'adresse source par socket brut. Un `refused` (la destination répond)
-  compterait comme une sortie, pas comme un blocage. La création d'un **socket brut** est permise à
-  root (sans portée : l'envoi reste filtré par pf) et refusée aux comptes de service
-  (`allow.noraw_sockets`). `bpf` n'est présent que dans une jail qui fait du DHCP (jeu de règles
-  `devfs`) : dans `mgmt`, et dans `edge` seulement avec une interface. Dans le **répertoire partagé**
+  compterait comme une sortie, pas comme un blocage. La création d'un **socket brut** par root reste
+  sans portée (l'envoi est filtré par pf). **`/dev/bpf` n'est pas ouvrable** dans les jails, et pf
+  **ferme la sortie Ethernet** (`ether block out l3 all` en dernière règle). Dans le **répertoire partagé**
   avec le démon de temps, un service peut poser un lien, mais l'hôte ne le suit pas (`nosymfollow`,
   témoin : il suit un fichier ordinaire) et `mknod` y est refusé ; la lecture de ce socket par l'API
   est bornée (1 s, 1 Mio). Confinement mesuré (`securelevel` 1, montage interdit, pas de jail

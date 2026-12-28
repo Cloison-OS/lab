@@ -55,6 +55,8 @@
 #                       disponibles »
 #   --une-interface     une seule interface (vtnet0, rattachée à mgmt, Enclave edge sans
 #                       interface) : sous-ensemble des contrôles (voir README)
+#   --api-longue        en plus : connexion API maintenue 6 min, puis fermeture par le serveur
+#                       (environ 7 min 30 de plus)
 # Banc : LAB_BANC (défaut : celui du script) ; VM : ESSAI_VM (défaut essai) et <ESSAI_VM>-outil.
 # Dépôt build (liste des interpréteurs, certificat épinglé) : CLOISON_BUILD, défaut
 # ~/cloisonos/github/build. Ports du banc à partir de LAB_PORT_MIN (défaut 2322 ici).
@@ -65,6 +67,7 @@ LAB=$(readlink -m "${LAB_BANC:-$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd
 export LAB_BANC=$LAB
 LABCMD=$(dirname "$(readlink -f "$0")")/lab
 BUILD=$(readlink -m "${CLOISON_BUILD:-$HOME/cloisonos/github/build}")
+CLOISONOS=$(readlink -m "${CLOISON_CLOISONOS:-$HOME/cloisonos/github/cloisonos}")
 # Noms des VM : ESSAI_VM (défaut essai ; préfixe propre à un essai mené en parallèle d'un autre).
 VM=${ESSAI_VM:-essai}
 OUTIL=$VM-outil
@@ -132,7 +135,7 @@ PC_REFUS_ESPACES='espaces mal plac|refuse les espaces'
 usage() { sed -n '/^# Usage/,/^# ~\/cloisonos/p' "$0"; exit 2; }
 die() { echo "essai-image : ÉCHEC : $*" >&2; exit 1; }
 
-EXIGER_SIG=0 GARDER=0 SRC="" RAPPORTS=${ESSAI_RAPPORTS:-} CLI="" SONDE="" UNE_IF=0
+EXIGER_SIG=0 GARDER=0 SRC="" RAPPORTS=${ESSAI_RAPPORTS:-} CLI="" SONDE="" UNE_IF=0 LONGUE=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --exiger-signature) EXIGER_SIG=1; shift ;;
@@ -141,6 +144,7 @@ while [ $# -gt 0 ]; do
     --cli) [ $# -ge 2 ] || usage; CLI=$(readlink -f "$2"); shift 2 ;;
     --sonde) [ $# -ge 2 ] || usage; SONDE=$(readlink -f "$2"); shift 2 ;;
     --une-interface) UNE_IF=1; shift ;;
+    --api-longue) LONGUE=1; shift ;;   # en plus : connexion API maintenue > 5 min (allonge l'essai)
     --totp-rfc6238) SRC=--totp; shift ;;   # auto-contrôle de la fonction totp (CI)
     -*) usage ;;
     *) [ -z "$SRC" ] || usage; SRC=$1; shift ;;
@@ -437,6 +441,9 @@ fait host.ifaces "$(ifconfig -l)"
 fait host.routes4 "$(netstat -rn -f inet 2>/dev/null | awk '($1 == "default" || $1 ~ /^[0-9]/) && $1 !~ /^127\./ { n++ } END { print n + 0 }')"
 fait host.listen "$(sockstat -qln -46 -j 0 2>/dev/null | awk '{ print $6 }' | grep -vE '^(127\.0\.0\.1|\[?::1\]?):' | grep -c ':')"
 fait pf.host "$([ -c /dev/pf ] && echo present || echo absent)"
+# Filtrage Ethernet (cloisonos#84) : la dernière règle ether de chaque jail ferme la sortie
+# (« ether block out l3 all »). /dev/pf est sur l'hôte ; pfctl le lit par l'entrée standard.
+for e in edge mgmt; do fait "ether.$e" "$(jexec $e /sbin/pfctl -p /dev/stdin -s ether 0<>/dev/pf 2>/dev/null | tail -1)"; done
 # Confinement des jails : sockets bruts, montage, heure, jail dans la jail, securelevel.
 for e in edge mgmt; do
   fait "jail.$e" "$(jls -j $e -h allow.raw_sockets allow.mount allow.settime allow.adjtime children.max securelevel 2>/dev/null | tail -1)"
@@ -495,7 +502,7 @@ if [ -x "$S0" ]; then
   fait part.hote.lien "$($S0 open /var/run/cloison/ntp/essai-lien)"
   fait part.hote.fichier "$($S0 open /var/run/cloison/ntp/essai-fichier)"
   for x in essai-lien essai-lien2 essai-fichier; do jexec -U ntpd mgmt $P unlink /var/run/ntpd-rs/$x >/dev/null 2>&1; done
-  # bpf : présent seulement dans une jail qui fait du DHCP (dhclient) ; jamais ailleurs.
+  # /dev/bpf absent des jails (contrôle « absent »).
   fait bpf.edge "$(jexec edge $P bpfopen)"
   fait bpf.mgmt "$(jexec mgmt $P bpfopen)"
   for e in edge mgmt; do umount /var/run/cloison/jails/$e/var/empty 2>/dev/null; done
@@ -1137,6 +1144,77 @@ if [ "$API_VUE" = 1 ] && [ -n "$ADMIN" ]; then
       if [ "$c" = 200 ] && grep -q "\"name\":\"$ADMIN_IF\"" "$TMP/corps"; then ok admin.api.interface.uuid "interface désignée par son UUID : 200"
       else ko admin.api.interface.uuid "$c $(head -c 120 "$TMP/corps")"; fi
     fi
+    # Interface OpenAPI (A37) : document complet servi avec le jeton (~110 Kio). Corps comparé au
+    # fichier versionné du dépôt cloisonos s'il est présent (sinon taille et forme seulement).
+    c=$(bearer "$API_PREFIX/openapi.json"); tO=$(wc -c < "$TMP/corps" | tr -d ' ')
+    SPEC="$CLOISONOS/apispec/openapi.json"; note=" (fichier versionné absent, comparaison ignorée)"; spec_ok=1
+    if [ -f "$SPEC" ]; then
+      if cmp -s "$TMP/corps" "$SPEC"; then note=", identique au fichier versionné"
+      else note=", DIFFÈRE du fichier versionné ($(wc -c < "$SPEC" | tr -d ' ') o)"; spec_ok=0; fi
+    fi
+    if [ "$c" = 200 ] && [ "$tO" -gt 50000 ] && head -c 32 "$TMP/corps" | grep -q '"openapi"' && [ "$spec_ok" = 1 ]; then
+      ok admin.api.openapi "200, $tO octets$note"
+    else ko admin.api.openapi "code $c, $tO octets$note"; fi
+    # 50 requêtes openapi.json sur UNE connexion maintenue (keep-alive) : débit indicatif.
+    t0=$(date +%s.%N); urls=""; i=0
+    while [ $i -lt 50 ]; do urls="$urls https://$MGMT$API_PREFIX/openapi.json"; i=$((i + 1)); done
+    # shellcheck disable=SC2086  # $urls : 50 URLs voulues, non guillemetées
+    nb=$(printf 'Authorization: Bearer %s\n' "$TOK" | curl -sS --max-time 180 --proto '=https' --tlsv1.3 \
+      --cacert "$RACINE" --connect-to "$MGMT:443:127.0.0.1:$HP" -H @- -o /dev/null -w '%{http_code}\n' $urls 2>/dev/null | grep -c '^200$')
+    deb=$(awk -v a="$t0" -v b="$(date +%s.%N)" -v n="$nb" -v s="$tO" 'BEGIN{ d=b-a; if(d<=0)d=0.001; printf "%.1f Mo/s, %.0f req/s", n*s/d/1e6, n/d }')
+    si admin.api.openapi.debit "50 requêtes sur une connexion maintenue : $nb/50 en 200 ($deb)" "$nb/50" [ "$nb" = 50 ]
+    # Connexion maintenue (option --api-longue) : un client persistant garde UNE connexion TLS et
+    # fait GET / toutes les 30 s pendant 6 min (≥ 5 relevés du cron pendant ce temps), même port
+    # source, sans reconnexion. Puis silence : le serveur ferme vers 60 s (apid IdleTimeout 60 s) ;
+    # une fermeture hors de 45 à 80 s est un échec. GET / est public (aucun identifiant).
+    if [ "$LONGUE" = 1 ]; then
+      cat > "$TMP/api_tenue.py" <<'PY'
+import ssl, socket, sys, time
+host, port, ca = sys.argv[1], int(sys.argv[2]), sys.argv[3]
+ctx = ssl.create_default_context(cafile=ca)
+ctx.set_alpn_protocols(['http/1.1'])
+s = ctx.wrap_socket(socket.create_connection(("127.0.0.1", port), timeout=20), server_hostname=host)
+sport = s.getsockname()[1]
+req = ("GET / HTTP/1.1\r\nHost: " + host + "\r\nConnection: keep-alive\r\n\r\n").encode()
+def get():
+    s.sendall(req); s.settimeout(20); buf = b""
+    while b"\r\n\r\n" not in buf:
+        d = s.recv(4096)
+        if not d: return None
+        buf += d
+    head, rest = buf.split(b"\r\n\r\n", 1)
+    st = head.split(b"\r\n", 1)[0].split(b" ")[1].decode()
+    cl = 0
+    for l in head.split(b"\r\n"):
+        if l.lower().startswith(b"content-length:"): cl = int(l.split(b":")[1])
+    body = rest
+    while len(body) < cl:
+        d = s.recv(65536)
+        if not d: break
+        body += d
+    return st
+ok = 0; n = 12
+for i in range(n):
+    r = get()
+    if r != "200" or s.getsockname()[1] != sport: break
+    ok += 1
+    if i < n - 1: time.sleep(30)
+s.settimeout(100); t = time.time(); closed = -1
+try:
+    while True:
+        d = s.recv(4096)
+        if not d: closed = time.time() - t; break
+except Exception:
+    closed = time.time() - t
+print("reponses=%d/%d port_source=%d stable=%s fermeture_apres=%.0fs" % (ok, n, sport, "oui" if ok == n else "non", closed))
+PY
+      r=$(python3 -I "$TMP/api_tenue.py" "$MGMT" "$HP" "$RACINE" 2>/dev/null)
+      rep=$(printf '%s' "$r" | sed -n 's/.*reponses=\([0-9]*\).*/\1/p')
+      fer=$(printf '%s' "$r" | sed -n 's/.*fermeture_apres=\([0-9]*\)s.*/\1/p')
+      tenu=0
+      if [ "${rep:-0}" -ge 12 ] && [ "${fer:-0}" -ge 45 ] && [ "${fer:-0}" -le 80 ]; then tenu=1; fi
+      si admin.api.tenue "12 GET / sur 6 min, une seule connexion, puis fermeture serveur : $r" "$r" [ "$tenu" = 1 ]
+    fi
     eq admin.api.logout "$(printf 'Authorization: Bearer %s\n' "$TOK" | requete "$MGMT" DELETE "$API_PREFIX/session" -H @-)" 204
     erreur admin.api.status.ferme "$(printf 'Authorization: Bearer %s\n' "$TOK" | requete "$MGMT" GET "$API_PREFIX/status" -H @-)" 401 invalid_token
   fi
@@ -1595,15 +1673,11 @@ else
       vd "enclaves.$e.sec.key" "enclaves.$e.sec.key" enoent "clé de cloison-secretd invisible de $e"
       vd "enclaves.$e.sec.authd" "enclaves.$e.sec.authd" enoent "socket de cloison-authd invisible de $e"
       si "enclaves.$e.pfctl" "root ne peut lire ni modifier pf depuis $e (ni /dev/pf ni netlink)" "$(val enclaves.$e.pfctl)" contient "$(val enclaves.$e.pfctl)" 'No such file|[Pp]ermission denied|[Nn]etlink'
+      si "enclaves.ether.$e" "pf ferme la sortie Ethernet dans $e (ether block out)" "$(val enclaves.ether.$e)" contient "$(val enclaves.ether.$e)" 'ether block out'
     done
-    # bpf suit le jeu de règles devfs DHCP : présent dans mgmt (dhclient) ; dans edge seulement s'il
-    # a une interface (deux interfaces), absent à une interface (edge sans interface, donc sans DHCP).
-    vd enclaves.bpf.mgmt enclaves.bpf.mgmt open "bpf présent dans mgmt (DHCP)"
-    if [ "$UNE_IF" = 1 ]; then
-      vd enclaves.bpf.edge enclaves.bpf.edge enoent "bpf absent d'edge (sans interface, donc sans DHCP)"
-    else
-      vd enclaves.bpf.edge enclaves.bpf.edge open "bpf présent dans edge (DHCP)"
-    fi
+    # /dev/bpf absent des jails.
+    vd enclaves.bpf.mgmt enclaves.bpf.mgmt enoent "/dev/bpf absent de mgmt"
+    vd enclaves.bpf.edge enclaves.bpf.edge enoent "/dev/bpf absent d'edge"
     # Socket brut : créable par root (sans portée : l'envoi reste filtré par pf, voir enclaves.*.spoof),
     # refusé aux comptes de service (allow.noraw_sockets).
     vd enclaves.raw.edge.root enclaves.raw.edge.root open "socket brut créable par root dans edge (envoi filtré par pf)"
