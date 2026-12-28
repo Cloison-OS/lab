@@ -1589,11 +1589,16 @@ M=$(cat $L/messages* 2>/dev/null) A=$(cat $L/auth.log* 2>/dev/null)
 boots=$(echo "$M" | grep -c 'kernel boot file is')
 apid=$(echo "$A" | grep -c 'event=api.started')
 relayd=$(echo "$A" | grep -c 'event=relay.started')
+secretd=$(echo "$A" | grep -c 'event=secretd.started')
+[ -x /mnt/copie/usr/local/sbin/cloison-secretd ] || secretd=$boots   # image antérieure (cloisonos#9)
 authd=$(echo "$A" | grep -a 'cloison-authd' | grep -c 'prêt sur')
-if [ "$boots" -ge 1 ] && [ "$apid" = "$boots" ] && [ "$relayd" = "$boots" ] && [ "$authd" = "$boots" ]; then
-  r hors.demarrages réussi "$boots démarrage(s) du système : cloison-apid $apid, cloison-relayd $relayd, cloison-authd $authd"
-else r hors.demarrages échoué "$boots démarrage(s) du système : cloison-apid $apid, cloison-relayd $relayd, cloison-authd $authd"; fi
+if [ "$boots" -ge 1 ] && [ "$apid" = "$boots" ] && [ "$relayd" = "$boots" ] && [ "$authd" = "$boots" ] && [ "$secretd" = "$boots" ]; then
+  r hors.demarrages réussi "$boots démarrage(s) du système : cloison-apid $apid, cloison-relayd $relayd, cloison-authd $authd, cloison-secretd $secretd"
+else r hors.demarrages échoué "$boots démarrage(s) du système : cloison-apid $apid, cloison-relayd $relayd, cloison-authd $authd, cloison-secretd $secretd"; fi
 pl=$(printf '%s\n%s\n' "$M" "$A" | grep -aE 'panic:|fatal error:|SIGSEGV|exited on signal|core dumped|goroutine [0-9]+ \[|runtime error' | head -3 | cut -c1-200 | tr '\n' ';')
+# Rien de ce qui vient du réseau n'atteint cloison-secretd (cloisonos#9) : aucun refus à son journal.
+sr=$(echo "$A" | grep -a 'cloison-secretd\[' | grep -E 'event=secretd\.refused|result=error' | head -2 | cut -c1-200 | tr '\n' ';')
+[ -z "$sr" ] && r hors.secretd réussi "aucune requête refusée ni en échec chez cloison-secretd" || r hors.secretd échoué "$sr"
 [ -z "$pl" ] && r hors.plantages réussi "aucun panic, aucune erreur fatale, aucun signal" || r hors.plantages échoué "$pl"
 fg=$(echo "$A" | grep -a 'user=att-forge' | grep -av 'att-journal')
 [ -z "$fg" ] && r hors.journal.injection réussi "aucune ligne forgée (fin de ligne échappée)" || r hors.journal.injection échoué "$(echo "$fg" | head -1 | cut -c1-200)"
