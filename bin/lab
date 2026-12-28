@@ -23,7 +23,8 @@
 #   rang 1 vtnet1 = mgmt        10.0.3.0/24, SSH redirigé sur 127.0.0.1:<port>
 set -euo pipefail
 
-LAB=$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)
+# Banc : celui du script, ou LAB_BANC (script lancé depuis un worktree, banc du clone principal).
+LAB=$(readlink -m "${LAB_BANC:-$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)}")
 REL=${LAB_RELEASE:-15.2-RELEASE}
 IMG_XZ="$LAB/images/FreeBSD-$REL-amd64-BASIC-CLOUDINIT-zfs.qcow2.xz"
 BASE="$LAB/images/FreeBSD-$REL-amd64-BASIC-CLOUDINIT-zfs.qcow2"
@@ -62,6 +63,8 @@ cmd_create() {
   mkdir -p "$d"
   qemu-img create -q -f qcow2 -F qcow2 -b "$BASE" "$d/disk.qcow2" "${2:-20G}"
   cp "$OVMF_VARS" "$d/efivars.fd"
+  # UUID SMBIOS de la VM, comme en donne tout hyperviseur (FreeBSD : kenv smbios.system.uuid).
+  cat /proc/sys/kernel/random/uuid > "$d/uuid"
   # port SSH libre à partir de 2222 (LAB_PORT_MIN), hors des ports déjà attribués à une VM
   # (même arrêtée)
   local p=${LAB_PORT_MIN:-2222}
@@ -110,9 +113,16 @@ cmd_start() {
       [ "$slot" -lt 31 ] || die "disks.extra : trop de disques"
     done < "$d/disks.extra"
   fi
+  # UUID SMBIOS (vms/<nom>/uuid) ; une VM créée sans lui n'en a pas, comme avant.
+  local u=""
+  if [ -f "$d/uuid" ]; then
+    u=$(cat "$d/uuid")
+    [[ "$u" =~ ^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$ ]] || die "vms/$1/uuid : UUID invalide"
+    u="-uuid $u"
+  fi
   local run=(bash -c); [ -w /dev/kvm ] || run=(sudo -g kvm -u "$USER" bash -c)
   "${run[@]}" "qemu-system-x86_64 \
-    -name '$1' -machine q35,accel=kvm -cpu host -smp ${LAB_CPUS:-2} -m ${LAB_MEM:-4096} \
+    -name '$1' -machine q35,accel=kvm -cpu host -smp ${LAB_CPUS:-2} -m ${LAB_MEM:-4096} $u \
     -drive if=pflash,format=raw,readonly=on,file=$OVMF_CODE \
     -drive if=pflash,format=raw,file='$d/efivars.fd' \
     -drive if=virtio,format=qcow2,file='$d/disk.qcow2',discard=unmap \
