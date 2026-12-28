@@ -18,7 +18,8 @@
 #               ou à soulignés refusés (400 invalid_header), anciens noms X-* sans effet ; CORS,
 #               Vary et compression
 #   json        une règle d'ADR-0041 par cas (clés en double, UTF-8, octet nul, nombres,
-#               extensions, types, prototype, injections, Content-Type, données en trop)
+#               extensions, types, prototype, injections, Content-Type, données en trop) ;
+#               bornes de part et d'autre, champ fautif désigné, jamais la valeur
 #   web         session par cookie et CSRF (A33) : jeton absent, vide, altéré, d'une autre
 #               session ; Authorization prioritaire ; cookie inconnu ou révoqué ; CORS
 #   robustesse  rafales, connexions neuves, connexions muettes, plafond du relais, envoi lent
@@ -944,91 +945,140 @@ fi
 # ============================================================================================
 if joue json; then
   step "Famille json : JSON strict (ADR-0041), un cas par règle"
-  # json_cas <id> <sorte> <détail> : corps sur l'entrée, POST session (transport invalide : rien
-  # n'atteint cloison-authd). Sortes :
-  #   regle     règle déjà en place (cloisonos#46) : refus 400 invalid_body attendu
-  #   adr41     règle d'ADR-0041 à venir (cloisonos#66) : refus attendu ; accepté par le décodeur
-  #             (400 invalid_field du transport) → « non disponible (cloisonos#66) »
-  #   structure aucune route de l'image n'a de champ de ce genre : un refus vient du type ou du
-  #             champ inconnu, la borne n'est pas vérifiable → « non disponible » (sauf plantage)
-  #   admis     JSON valide : il doit passer le décodeur (400 invalid_field du transport)
+  # json_cas <id> <attendu> <pointeur> <détail> : corps sur l'entrée, POST session. Aucun de ces
+  # corps n'atteint cloison-authd ni le compteur d'échecs. attendu :
+  #   corps   refusé par l'analyse stricte, ou champ inconnu : 400 invalid_body
+  #   champ   JSON admis, valeur refusée par le schéma de la route : 400 invalid_field
+  # pointeur : champ fautif exigé dans errors[].pointer ; « - » : aucun champ désigné. Il prouve la
+  # règle visée : juste en dessous d'une borne, le corps passe l'analyse et n'est refusé que pour
+  # le type du champ (« champ »).
   json_cas() {
-    local id=json.$1 sorte=$2 det=$3 c k
+    local id=json.$1 attendu=invalid_body det=$4 c k p
+    [ "$2" = champ ] && attendu=invalid_field
     c=$(requete POST "$API_PREFIX/session" -H "$JSON" --data-binary @-)
     k=$(code_probleme)
+    p=$(grep -o '"pointer":"[^"]*"' "$TMP/corps" | cut -d'"' -f4 | tr '\n' ' ' || true)
     if grep -aq 'attmq' "$TMP/corps"; then ko "$id" "$det : la valeur reçue est renvoyée"; return; fi
-    case "$c" in 5*|curl*|000) ko "$id" "$det : $c (plantage ou absence de réponse)"; return ;; esac
-    case "$sorte:$c:$k" in
-      regle:400:invalid_body|adr41:400:invalid_body) ok "$id" "$det : 400 invalid_body" ;;
-      adr41:400:invalid_field) nd "$id" "$det : accepté par le décodeur (cloisonos#66)" ;;
-      structure:400:*) nd "$id" "$det : 400 $k, refus par le type ou le champ inconnu ; borne à vérifier avec cloisonos#66" ;;
-      admis:400:invalid_field) ok "$id" "$det : admis par le décodeur" ;;
-      *) ko "$id" "$det : $c $k" ;;
-    esac
+    if [ "$c:$k" != "400:$attendu" ]; then ko "$id" "$det : $c $k, attendu 400 $attendu"
+    elif [ "$3" = - ] && [ -z "$p" ]; then ok "$id" "$det : 400 $k"
+    elif [ "$3" != - ] && printf ' %s' "$p" | grep -Fq " $3 "; then ok "$id" "$det : 400 $k, $3"
+    else ko "$id" "$det : 400 $k, champ désigné « ${p% } », attendu « $3 »"; fi
   }
   B='"user":"attmq","password":"x","code":"000000"'
+  R='"password":"x","code":"0"'
   T=$TRANSPORT_INVALIDE
-  printf '{%s,%s}' "$B" "$T" | json_cas temoin admis "objet neutre"
-  printf '{%s,%s}\n\t ' "$B" "$T" | json_cas espaces-finaux admis "espaces après la valeur racine"
-  printf '{"user":"a","user":"attmq","password":"x","code":"0",%s}' "$T" | json_cas cle-double adr41 "clé en double"
-  printf '{"user":"att\xffmq","password":"x","code":"0",%s}' "$T" | json_cas utf8-invalide adr41 "UTF-8 invalide (0xFF)"
-  printf '{"user":"att\xc0\xafmq","password":"x","code":"0",%s}' "$T" | json_cas utf8-surlong adr41 "UTF-8 sur-long (0xC0 0xAF)"
-  printf '{"user":"att\xed\xa0\x80mq","password":"x","code":"0",%s}' "$T" | json_cas utf8-substitut adr41 "substitut encodé en UTF-8 (0xED 0xA0 0x80)"
-  printf '\xef\xbb\xbf{%s,%s}' "$B" "$T" | json_cas bom adr41 "marque d'ordre des octets"
-  printf '{"user":"\\ud800attmq","password":"x","code":"0",%s}' "$T" | json_cas substitut-isole adr41 "substitut isolé \\uD800"
-  printf '{"user":"att\\udc00\\ud800mq","password":"x","code":"0",%s}' "$T" | json_cas substitut-inverse adr41 "substituts inversés"
-  { printf '{"user":"att'; printf '\0'; printf 'mq","password":"x","code":"0",%s}' "$T"; } | json_cas nul-brut adr41 "octet nul brut dans une valeur"
-  printf '{"user":"att\\u0000mq","password":"x","code":"0",%s}' "$T" | json_cas nul-echappe adr41 "octet nul échappé (\\u0000) dans une valeur"
-  printf '{"user\\u0000":"attmq","password":"x","code":"0",%s}' "$T" | json_cas nul-cle structure "octet nul échappé dans une clé"
-  printf '{%s,%s,"x":%s1%s}' "$B" "$T" "$(printf '[%.0s' $(seq 17))" "$(printf ']%.0s' $(seq 17))" | json_cas profondeur-17 structure "profondeur 17"
-  printf '{%s,%s,"x":%s1%s}' "$B" "$T" "$(printf '[%.0s' $(seq 1500))" "$(printf ']%.0s' $(seq 1500))" | json_cas profondeur-1500 structure "profondeur 1 500 (pile du parseur)"
-  printf '{%s,%s%s}' "$B" "$T" "$(for i in $(seq 61); do printf ',"k%d":0' "$i"; done)" | json_cas cles-65 structure "objet de 65 clés"
-  printf '{%s,%s,"x":[%s0]}' "$B" "$T" "$(printf '0,%.0s' $(seq 1000))" | json_cas tableau-1001 structure "tableau de 1 001 éléments"
-  printf '{%s,%s,"x":9007199254740993}' "$B" "$T" | json_cas entier-non-sur structure "entier hors des entiers sûrs (2^53 + 1)"
-  printf '{%s,%s,"x":1e3}' "$B" "$T" | json_cas exposant structure "nombre avec exposant"
-  printf '{%s,%s,"x":-0}' "$B" "$T" | json_cas moins-zero structure "-0"
-  printf '{%s,%s,"x":1e400}' "$B" "$T" | json_cas debordement structure "nombre hors de l'IEEE 754 (1e400)"
-  printf '{"user":NaN,"password":"x","code":"0",%s}' "$T" | json_cas nan adr41 "NaN"
-  printf '{"user":Infinity,"password":"x","code":"0",%s}' "$T" | json_cas infinity adr41 "Infinity"
-  printf '{"user":0x10,"password":"x","code":"0",%s}' "$T" | json_cas hexa adr41 "nombre hexadécimal"
-  printf '{/* att */%s,%s}' "$B" "$T" | json_cas commentaire adr41 "commentaire"
-  printf '{%s,%s,}' "$B" "$T" | json_cas virgule-finale adr41 "virgule finale"
-  printf "{'user':'attmq','password':'x','code':'0',%s}" "$T" | json_cas guillemets-simples adr41 "guillemets simples"
-  printf '{user:"attmq","password":"x","code":"0",%s}' "$T" | json_cas cle-sans-guillemets adr41 "clé sans guillemets"
-  printf '{%s,%s,"admin":true}' "$B" "$T" | json_cas champ-inconnu regle "champ inconnu (affectation de masse)"
-  printf '{%s,%s,"User":"x"}' "$B" "$T" | json_cas champ-casse adr41 "champ connu, autre casse (User)"
-  printf '{"user":1,"password":"x","code":"0",%s}' "$T" | json_cas type-nombre regle "nombre pour une chaîne"
-  printf '{"user":true,"password":"x","code":"0",%s}' "$T" | json_cas type-booleen regle "booléen pour une chaîne"
-  printf '{"user":["attmq"],"password":"x","code":"0",%s}' "$T" | json_cas type-tableau regle "tableau pour une chaîne"
-  printf '{"user":null,"password":"x","code":"0",%s}' "$T" | json_cas type-null adr41 "null pour une chaîne"
-  printf '{%s,"transport":"att","x":"1"}' "$B" | json_cas type-chaine-nombre structure "\"1\" pour un nombre"
-  for p in __proto__ constructor prototype; do
-    printf '{%s,%s,"%s":{"admin":true}}' "$B" "$T" "$p" | json_cas "prototype.$p" regle "clé $p (premier niveau)"
+  imbrique() { printf '[%.0s' $(seq "$1"); printf ']%.0s' $(seq "$1"); }   # <n> tableaux imbriqués
+  cles() { printf '"k1":0'; local i; for i in $(seq 2 "$1"); do printf ',"k%d":0' "$i"; done; }
+  zero15=$(printf '/0%.0s' $(seq 15))
+  # Témoins : JSON valide, seul le transport est refusé.
+  printf '{%s,%s}' "$B" "$T" | json_cas temoin champ '#/transport' "objet neutre"
+  printf '\n {%s,%s}\n\t ' "$B" "$T" | json_cas espaces champ '#/transport' "espaces autour de la racine"
+  printf '{"\\u0075ser":"att\\u00e9",%s}' "$R" | json_cas echappements champ '#/user' "échappements valides : analysés, puis motif du compte"
+  # Clés en double.
+  printf '{"user":"a","user":"attmq",%s}' "$R" | json_cas cle-double corps '#/user' "clé en double"
+  printf '{"user":"a","\\u0075ser":"attmq",%s}' "$R" | json_cas cle-double-echappee corps '#/user' "clé en double, l'une échappée"
+  printf '{"user":{"a":[{"b":1,"b":1}]},%s}' "$R" | json_cas cle-double-imbriquee corps '#/user/a/0/b' "clé en double, imbriquée"
+  # UTF-8.
+  printf '{"user":"att\xffmq",%s}' "$R" | json_cas utf8-invalide corps '#/user' "UTF-8 invalide (0xFF)"
+  printf '{"user":"att\xc0\xafmq",%s}' "$R" | json_cas utf8-surlong corps '#/user' "UTF-8 sur-long (0xC0 0xAF)"
+  printf '{"user":"att\xed\xa0\x80mq",%s}' "$R" | json_cas utf8-substitut corps '#/user' "substitut encodé en UTF-8 (0xED 0xA0 0x80)"
+  printf '\xef\xbb\xbf{%s,%s}' "$B" "$T" | json_cas bom corps - "marque d'ordre des octets"
+  printf '{"user":"\\ud800attmq",%s}' "$R" | json_cas substitut-isole corps '#/user' "substitut isolé \\uD800"
+  printf '{"user":"att\\udc00\\ud800mq",%s}' "$R" | json_cas substitut-inverse corps '#/user' "substituts inversés"
+  printf '{"user":"att\\uffffmq",%s}' "$R" | json_cas non-caractere corps '#/user' "non-caractère \\uFFFF (RFC 7493 § 2.1)"
+  # Octet nul.
+  { printf '{"user":"att'; printf '\0'; printf 'mq",%s}' "$R"; } | json_cas nul-brut corps '#/user' "octet nul brut dans une valeur"
+  printf '{"user":"att\\u0000mq",%s}' "$R" | json_cas nul-echappe corps '#/user' "octet nul échappé (\\u0000) dans une valeur"
+  printf '{"user\\u0000":"attmq",%s}' "$R" | json_cas nul-cle corps - "octet nul échappé dans une clé"
+  # Bornes : juste en dessous, l'analyse passe (type refusé) ; juste au-dessus, elle refuse.
+  printf '{"user":%s,%s}' "$(imbrique 15)" "$R" | json_cas profondeur-16 champ '#/user' "profondeur 16, racine comprise"
+  printf '{"user":%s,%s}' "$(imbrique 16)" "$R" | json_cas profondeur-17 corps "#/user$zero15" "profondeur 17"
+  printf '{"user":%s,%s}' "$(imbrique 1500)" "$R" | json_cas profondeur-1500 corps "#/user$zero15" "profondeur 1 500 (pile du parseur)"
+  printf '{"user":{%s},%s}' "$(cles 64)" "$R" | json_cas cles-64 champ '#/user' "objet de 64 clés"
+  printf '{"user":{%s},%s}' "$(cles 65)" "$R" | json_cas cles-65 corps '#/user' "objet de 65 clés"
+  printf '{"user":[%s0],%s}' "$(printf '0,%.0s' $(seq 999))" "$R" | json_cas tableau-1000 champ '#/user' "tableau de 1 000 éléments"
+  printf '{"user":[%s0],%s}' "$(printf '0,%.0s' $(seq 1000))" "$R" | json_cas tableau-1001 corps '#/user' "tableau de 1 001 éléments"
+  printf '{"%s":1,%s}' "$(printf 'k%.0s' $(seq 64))" "$B" | json_cas cle-64 corps - "clé de 64 caractères, jamais rendue"
+  # Nombres.
+  printf '{"user":9007199254740991,%s}' "$R" | json_cas entier-sur champ '#/user' "2^53 - 1, dernier entier sûr"
+  printf '{"user":-9007199254740991,%s}' "$R" | json_cas entier-sur-negatif champ '#/user' "-(2^53) + 1"
+  printf '{"user":9007199254740992,%s}' "$R" | json_cas entier-non-sur corps '#/user' "2^53, hors des entiers sûrs"
+  printf '{"user":-9007199254740992,%s}' "$R" | json_cas entier-non-sur-negatif corps '#/user' "-(2^53)"
+  printf '{"user":18446744073709551617,%s}' "$R" | json_cas debordement-64 corps '#/user' "2^64 + 1"
+  printf '{"user":1e3,%s}' "$R" | json_cas exposant corps '#/user' "nombre avec exposant"
+  printf '{"user":1.0,%s}' "$R" | json_cas decimal corps '#/user' "nombre décimal"
+  printf '{"user":-0,%s}' "$R" | json_cas moins-zero corps '#/user' "-0"
+  printf '{"user":01,%s}' "$R" | json_cas zero-de-tete corps '#/user' "zéro de tête"
+  printf '{"user":1e400,%s}' "$R" | json_cas debordement corps '#/user' "nombre hors de l'IEEE 754 (1e400)"
+  printf '{"user":0x10,%s}' "$R" | json_cas hexa corps '#/user' "nombre hexadécimal"
+  # Extensions non standard.
+  printf '{"user":NaN,%s}' "$R" | json_cas nan corps '#/user' "NaN"
+  printf '{"user":Infinity,%s}' "$R" | json_cas infinity corps '#/user' "Infinity"
+  printf '{/* att */%s,%s}' "$B" "$T" | json_cas commentaire corps - "commentaire"
+  printf '{%s,%s,}' "$B" "$T" | json_cas virgule-finale corps - "virgule finale"
+  printf "{'user':'attmq',%s}" "$R" | json_cas guillemets-simples corps - "guillemets simples"
+  printf '{user:"attmq",%s}' "$R" | json_cas cle-sans-guillemets corps - "clé sans guillemets"
+  # Schéma : champs inconnus, types stricts, champs obligatoires, énumération.
+  printf '{%s,"admin":true}' "$B" | json_cas champ-inconnu corps '#/admin' "champ inconnu (affectation de masse)"
+  printf '{%s,"User":"x"}' "$B" | json_cas champ-casse corps '#/User' "champ connu, autre casse (User)"
+  printf '{"user":1,%s}' "$R" | json_cas type-nombre champ '#/user' "nombre pour une chaîne"
+  printf '{"user":true,%s}' "$R" | json_cas type-booleen champ '#/user' "booléen pour une chaîne"
+  printf '{"user":["attmq"],%s}' "$R" | json_cas type-tableau champ '#/user' "tableau pour une chaîne"
+  printf '{"user":null,%s}' "$R" | json_cas type-null champ '#/user' "null pour une chaîne"
+  printf '{%s,"transport":null}' "$B" | json_cas type-null-facultatif champ '#/transport' "null pour un champ facultatif"
+  printf '{"user":"attmq","code":"0"}' | json_cas champ-absent champ '#/password' "champ obligatoire absent"
+  printf '{%s,"transport":"Cookie"}' "$B" | json_cas enumeration-casse champ '#/transport' "énumération, autre casse"
+  # Longueurs : octets UTF-8, comme cloison-authd. Le transport invalide retient le corps juste en
+  # dessous de la borne ; le champ long ne doit alors pas être désigné.
+  # shellcheck disable=SC2059  # $1 : caractère de l'essai
+  long() { printf "$1%.0s" $(seq "$2"); }   # <caractère> <fois>
+  for b in "user a 32" "password é 128" "code 1 64"; do
+    read -r ch car n <<< "$b"
+    for d in 0 1; do
+      v=$(long "$car" $((n + d)))
+      case "$ch" in
+        user) printf '{"user":"%s",%s,%s}' "$v" "$R" "$T" ;;
+        password) printf '{"user":"attmq","password":"%s","code":"0",%s}' "$v" "$T" ;;
+        code) printf '{"user":"attmq","password":"x","code":"%s",%s}' "$v" "$T" ;;
+      esac > "$TMP/long"
+      if [ "$d" = 1 ]; then json_cas "longueur.$ch.au-dessus" champ "#/$ch" "$ch : $((n + 1)) × « $car »" < "$TMP/long"
+      else
+        json_cas "longueur.$ch.limite" champ '#/transport' "$ch : $n × « $car »" < "$TMP/long"
+        si "json.longueur.$ch.limite.admis" "$ch admis à sa borne" "$ch refusé à sa borne" \
+          [ "$(grep -c "\"pointer\":\"#/$ch\"" "$TMP/corps" || true)" = 0 ]
+      fi
+    done
   done
-  printf '{%s,%s,"x":{"__proto__":{"admin":true}}}' "$B" "$T" | json_cas prototype.imbrique structure "__proto__ imbriqué"
+  # Pollution de prototype, NoSQL, SQL, XSS.
+  for p in __proto__ constructor prototype; do
+    printf '{%s,"%s":{"admin":true}}' "$B" "$p" | json_cas "prototype.$p" corps "#/$p" "clé $p (premier niveau)"
+    printf '{"user":{"a":[{"%s":1}]},%s}' "$p" "$R" | json_cas "prototype.imbrique.$p" corps "#/user/a/0/$p" "clé $p imbriquée"
+  done
   # shellcheck disable=SC2016  # $gt et $where : opérateurs NoSQL littéraux
-  printf '{"user":{"$gt":""},"password":"x","code":"0",%s}' "$T" | json_cas nosql.gt regle "opérateur NoSQL \$gt"
+  printf '{"user":{"$gt":""},%s}' "$R" | json_cas nosql.gt corps '#/user/%24gt' "opérateur NoSQL \$gt"
   # shellcheck disable=SC2016
-  printf '{"$where":"1","user":"attmq","password":"x","code":"0",%s}' "$T" | json_cas nosql.where-cle regle "clé \$where"
-  printf '{"user.name":"x",%s,%s}' "$B" "$T" | json_cas cle-point regle "clé avec un point"
+  printf '{"$where":"1",%s}' "$B" | json_cas nosql.where-cle corps '#/%24where' "clé \$where"
+  printf '{"user.name":"x",%s}' "$B" | json_cas cle-point corps '#/user.name' "clé avec un point"
   # shellcheck disable=SC2016
-  printf '{"user":"attmq$where","password":"x","code":"0",%s}' "$T" | json_cas nosql.where-valeur adr41 "\$where dans une valeur"
-  printf '{"user":"attmq'"'"' OR 1=1 --","password":"x","code":"0",%s}' "$T" | json_cas sql adr41 "fragment SQL dans le compte"
-  printf '{"user":"attmq<script>alert(1)</script>","password":"x","code":"0",%s}' "$T" | json_cas xss adr41 "<script> dans le compte"
-  printf '{%s,%s}{%s,%s}' "$B" "$T" "$B" "$T" | json_cas apres-racine regle "second objet après la valeur racine"
-  printf '{%s,%s} x' "$B" "$T" | json_cas apres-racine-texte regle "texte après la valeur racine"
-  printf '[{%s,%s}]' "$B" "$T" | json_cas racine-tableau regle "racine tableau"
-  printf '"attmq"' | json_cas racine-chaine regle "racine chaîne"
-  printf '' | json_cas vide regle "corps vide"
-  printf '{"user":"attmq",' | json_cas tronque regle "objet tronqué"
+  printf '{"user":"attmq$where",%s}' "$R" | json_cas nosql.where-valeur champ '#/user' "\$where dans une valeur"
+  printf '{"user":"attmq'"'"' OR 1=1 --",%s}' "$R" | json_cas sql champ '#/user' "fragment SQL dans le compte"
+  printf '{"user":"attmq<script>alert(1)</script>",%s}' "$R" | json_cas xss champ '#/user' "<script> dans le compte"
+  printf '{"<b>attm":"x",%s}' "$B" | json_cas xss-cle corps '#/%3Cb%3Eattm' "balise dans une clé : échappée dans le pointeur"
+  # Racine et fin du corps.
+  printf '{%s,%s}{%s,%s}' "$B" "$T" "$B" "$T" | json_cas apres-racine corps - "second objet après la valeur racine"
+  printf '{%s,%s} x' "$B" "$T" | json_cas apres-racine-texte corps - "texte après la valeur racine"
+  printf '[{%s,%s}]' "$B" "$T" | json_cas racine-tableau corps - "racine tableau"
+  printf '"attmq"' | json_cas racine-chaine corps - "racine chaîne"
+  printf 'null' | json_cas racine-null corps - "racine null"
+  printf '' | json_cas vide corps - "corps vide"
+  printf '{"user":"attmq",' | json_cas tronque corps - "objet tronqué"
   # Content-Type (ADR-0041, mise en œuvre § 3) : application/json exact, charset=utf-8 seul toléré.
-  type_cas() { # type_cas <id> <Content-Type> <code attendu> [adr41]
+  type_cas() { # type_cas <id> <Content-Type> <code attendu>
     local c k
     if [ -n "$2" ]; then c=$(printf '%s' "$CORPS_NEUTRE" | requete POST "$API_PREFIX/session" -H "Content-Type: $2" --data-binary @-)
     else c=$(printf '%s' "$CORPS_NEUTRE" | requete POST "$API_PREFIX/session" -H 'Content-Type:' --data-binary @-); fi
     k=$(code_probleme)
     if [ "$c" = "$3" ]; then ok "json.type.$1" "« $2 » : $c $k"
-    elif [ "${4:-}" = adr41 ] && [ "$c:$k" = 400:invalid_field ]; then nd "json.type.$1" "« $2 » : accepté (cloisonos#66)"
     else ko "json.type.$1" "« $2 » : $c $k, attendu $3"; fi
   }
   type_cas absent "" 415
@@ -1040,8 +1090,8 @@ if joue json; then
   type_cas text-json "text/json" 415
   type_cas double "application/json, text/plain" 415
   type_cas charset-utf8 "application/json; charset=utf-8" 400
-  type_cas charset-latin1 "application/json; charset=iso-8859-1" 415 adr41
-  type_cas parametre "application/json; att=1" 415 adr41
+  type_cas charset-latin1 "application/json; charset=iso-8859-1" 415
+  type_cas parametre "application/json; att=1" 415
   disponible json
 fi
 
@@ -1278,10 +1328,6 @@ if joue auth; then
   printf '{"user":"%s","password":"%s","code":"%s"}' "$ADMIN" "$APHRASE" "$CS" | echec secours-rejoue
   printf '{"user":"%s","password":"%s","code":"%s"}' "$ADMIN" "$APHRASE" "${ASECOURS[$k]^^}" | echec secours-variante
   CS=""
-  # Injection dans le journal (fin de ligne) et dans le protocole de cloison-authd (octet nul :
-  # champs décalés, origine forgée) : refusées comme un échec ordinaire.
-  printf '{"user":"att-journal\\nDec 27 00:00:00 att cloison-apid[1]: event=session.opened user=att-forge origin=192.0.2.7","password":"x","code":"000000"}' | echec journal
-  printf '{"user":"%s\\u0000x\\u0000000000\\u0000192.0.2.8","password":"x","code":"000000"}' "$ADMIN" | echec nul
   ref=inconnu mal="" lent=""
   for m in "${!ECH_MS[@]}"; do
     [ "$(cat "$TMP/ech-c-$m")" = 401 ] || mal="$mal $m:$(cat "$TMP/ech-c-$m")"
@@ -1292,10 +1338,27 @@ if joue auth; then
   mn=$(printf '%s\n' "${ECH_MS[@]}" | sort -n | head -1) mx=$(printf '%s\n' "${ECH_MS[@]}" | sort -n | tail -1)
   probs=$(cat "$TMP/ech-corps-$ref")
   if [ -z "$mal" ] && contient "$probs" '"code":"authentication_failed"'; then
-    ok auth.indistinct.corps "${#ECH_MS[@]} motifs (inconnu, phrase, TOTP, compte initial, secours rejoué et réécrit, injections) : 401 authentication_failed, corps et en-têtes identiques"
+    ok auth.indistinct.corps "${#ECH_MS[@]} motifs (inconnu, phrase, TOTP, compte initial, secours rejoué et réécrit) : 401 authentication_failed, corps et en-têtes identiques"
   else ko auth.indistinct.corps "écarts :$mal"; fi
   si auth.indistinct.plancher "toutes ≥ $PLANCHER_MS ms ($mn à $mx ms)" "sous le plancher :$lent" [ -z "$lent" ]
   si auth.indistinct.delai "écart de $((mx - mn)) ms entre motifs (≤ $ECART_MS)" "écart de $((mx - mn)) ms ($(for m in "${!ECH_MS[@]}"; do printf '%s:%s ' "$m" "${ECH_MS[$m]}"; done))" [ $((mx - mn)) -le "$ECART_MS" ]
+  # Injection dans le journal (fin de ligne) et dans le protocole de cloison-authd (octet nul :
+  # champs décalés, origine forgée) : refusées sur leur forme (ADR-0041), avant cloison-authd et
+  # le compteur d'échecs ; les journaux sont relus hors ligne.
+  c=$(printf '{"user":"att-journal\\nDec 27 00:00:00 att cloison-apid[1]: event=session.opened user=att-forge origin=192.0.2.7","password":"x","code":"000000"}' | requete POST "$API_PREFIX/session" -H "$JSON" --data-binary @-)
+  attendu auth.injection.journal "$c" 400 invalid_field
+  c=$(printf '{"user":"%s\\u0000x\\u0000000000\\u0000192.0.2.8","password":"x","code":"000000"}' "$ADMIN" | requete POST "$API_PREFIX/session" -H "$JSON" --data-binary @-)
+  attendu auth.injection.nul "$c" 400 invalid_body
+  # Corps mal formé : même réponse pour un compte qui existe et un compte inconnu.
+  mal=""
+  for f in '{"user":"%s"}' '{"user":"%s","password":"","code":"0"}' '{"user":"%s","password":"x","code":"-"}' '{"user":"%s","user":"x"}'; do
+    # shellcheck disable=SC2059  # $f : corps de l'essai
+    c=$(printf "$f" "$ADMIN" | requete POST "$API_PREFIX/session" -H "$JSON" --data-binary @-); cp "$TMP/corps" "$TMP/forme"
+    # shellcheck disable=SC2059
+    c2=$(printf "$f" att-inconnu | requete POST "$API_PREFIX/session" -H "$JSON" --data-binary @-)
+    [ "$c $c2" = "400 400" ] && cmp -s "$TMP/corps" "$TMP/forme" || mal="$mal $c/$c2"
+  done
+  si auth.forme.indistincte "corps mal formé : 400 identiques, compte existant ou inconnu" "écarts :$mal" [ -z "$mal" ]
   eq auth.compte-initial "$(cat "$TMP/ech-c-compte-initial")" 401
   eq auth.secours.rejeu "$(cat "$TMP/ech-c-secours-rejoue") $(cat "$TMP/ech-c-secours-variante")" "401 401"
   # Jeton révoqué : la session du code de secours, fermée, puis réutilisée.
@@ -1348,6 +1411,8 @@ if joue auth; then
   else ko auth.limite.origine "$c, Retry-After « $ra »"; fi
   c=$(printf '{"user":"%s","password":"%s","code":"%s"}' "$ADMIN" "$APHRASE" "000000" | requete POST "$API_PREFIX/session" -H "$JSON" --data-binary @-)
   attendu auth.limite.origine.admin "$c" 429 too_many_attempts
+  c=$(printf '{"user":"%s"}' "$ADMIN" | requete POST "$API_PREFIX/session" -H "$JSON" --data-binary @-)
+  attendu auth.limite.forme "$c" 400 invalid_field   # jugé sur la forme seule, limite atteinte ou non
   if cmp -s "$TMP/429-compte" "$TMP/429-origine"; then ok auth.limite.indistinct "429 identiques, par compte ou par origine"
   else ko auth.limite.indistinct "corps des 429 différents"; fi
   c=$(avec "$TOK" GET "$API_PREFIX/status")
@@ -1404,6 +1469,12 @@ sleep 3
 EXIGES="session.opened"
 { joue web || joue auth; } && EXIGES="$EXIGES session.closed"
 joue web && EXIGES="$EXIGES session.csrf_refused"
+# Refus de structure du JSON (ADR-0041, point 7), une cause stable chacun (cloisonos#67).
+if joue json; then
+  for k in duplicate_key nul_byte too_deep too_many_keys too_many_items invalid_key prototype_key unknown_field; do
+    EXIGES="$EXIGES request.refused.*cause=$k"
+  done
+fi
 ROB=0; joue robustesse && ROB=1
 joue auth && EXIGES="$EXIGES session.refused session.limited session.limited.*key=user session.limited.*key=origin"
 {
@@ -1436,6 +1507,8 @@ og=$(printf '%s\n%s\n' "$M" "$A" | grep -aE 'origin=192\.0\.2\.|depuis 192\.0\.2
 [ -z "$og" ] && r hors.origine.forgee réussi "aucune origine forgée (PROXY v2, octet nul) dans les journaux" || r hors.origine.forgee échoué "$og"
 echo "$A" | grep -a 'cloison-authd' | grep -q 'depuis 10.0.3.2' && r hors.origine.relais réussi "cloison-authd voit l'origine 10.0.3.2 (relais)" ||
   r hors.origine.relais échoué "origine du relais absente du journal de cloison-authd"
+vr=$(printf '%s\n%s\n' "$M" "$A" | grep -ac attmq)
+[ "$vr" = 0 ] && r hors.audit.valeurs réussi "aucune valeur d'un corps refusé dans les journaux" || r hors.audit.valeurs échoué "$vr ligne(s) portent une valeur reçue"
 ev=""
 for e in $EXIGES; do
   n=$(echo "$A" | grep -acE "event=$e")
