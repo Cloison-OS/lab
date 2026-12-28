@@ -134,18 +134,31 @@ faits relevés par l'instance (comme `cloison-secretd`) :
   `/interfaces`, `/interfaces/{nom|uuid}` conformes à l'état réel ; mêmes vues par la CLI (`cloison
   enclave list|show`, `cloison interface list|show`).
 - **Isolation de `system`** : une seule interface `lo0`, aucune route d'amont, aucune écoute hors
-  boucle locale (plus de `sshd`) ; `/dev/pf` sur l'hôte seulement.
-- **UUID** : forme longue v7 pour `system`, `mgmt`, `edge` et les interfaces ; stables après un
-  redémarrage. Deux instances de la même image tirent des UUID différents (généralisation).
+  boucle locale — **écoutes `*:` comprises** (plus de `sshd`). Vue de chaque jail (sonde `open`,
+  témoins `/dev/null` et `/etc/group` qui s'ouvrent) : `/dev/pf` jamais visible ; mémoire
+  (`/dev/mem`, `/dev/kmem`), ports d'E/S (`/dev/io`) et disques jamais visibles ; le socket et la
+  clé de `cloison-secretd` et le socket de `cloison-authd` jamais visibles ; et root ne peut ni lire
+  ni modifier pf depuis la jail (ni `/dev/pf`, ni netlink).
+- **UUID** : forme longue v7 pour `system`, `mgmt` et `edge` ; stables après un redémarrage. Deux
+  instances de la même image tirent des UUID différents (généralisation). (Les UUID des interfaces
+  ne sont pas contrôlés.)
 - **Rien dans l'image** : aucun UUID, bail DHCP, ancre DNSSEC ni état des Enclaves dans l'export ;
   racines des jails présentes et à jour (`cloison-enclave-roots check`).
-- **Attaques des jails** (sonde requise, `--sonde`) : en tant que root dans `edge` puis `mgmt`, et
-  sous l'uid de chaque service, toute sortie interdite est **bloquée** (vers `mgmt` directement ou
-  par le lien, vers le WAN sur un autre port ou protocole, usurpation d'adresse source par socket
-  brut) ; chaque contrôle a un **témoin positif** (un flux permis aboutit) pour qu'une sonde en
-  panne ne passe pas pour un blocage. Confinement des jails mesuré (`securelevel` 1, montage et
-  sockets bruts interdits, pas de jail fille) ; le réglage de l'heure est permis à `mgmt` (root),
-  interdit à `edge` — le risque accepté de l'ADR-0030. Aucun outil d'attaque ne reste dans l'image.
+- **Attaques des jails** (sonde requise, `--sonde`), **chacune avec un témoin positif** (une
+  ouverture ou un flux permis, qui échouerait si la sonde était en panne) : en tant que root dans
+  `edge` puis `mgmt`, et **sous l'uid des services de `mgmt`** (`unbound`, `ntpd`), toute sortie
+  interdite est **contenue** (refusée par pf — `EACCES` —, en délai, ou sans route) : vers `mgmt`
+  directement et par le lien (`v4` et `v6`), vers le WAN en TCP et en UDP (l'erreur d'écriture est
+  remontée), et l'usurpation d'adresse source par socket brut. Un `refused` (la destination répond)
+  compterait comme une sortie, pas comme un blocage. La création d'un **socket brut** est permise à
+  root (sans portée : l'envoi reste filtré par pf) et refusée aux comptes de service
+  (`allow.noraw_sockets`). `bpf` n'est présent que dans une jail qui fait du DHCP (jeu de règles
+  `devfs`) : dans `mgmt`, et dans `edge` seulement avec une interface. Dans le **répertoire partagé**
+  avec le démon de temps, un service peut poser un lien, mais l'hôte ne le suit pas (`nosymfollow`,
+  témoin : il suit un fichier ordinaire) et `mknod` y est refusé ; la lecture de ce socket par l'API
+  est bornée (1 s, 1 Mio). Confinement mesuré (`securelevel` 1, montage interdit, pas de jail
+  fille) ; le réglage de l'heure est permis à `mgmt`, interdit à `edge` — le risque accepté de
+  l'ADR-0030 (privilège relevé ; non exercé). Aucun outil d'attaque ne reste dans l'image.
 
 **Une seule interface (`--une-interface`).** Sous-ensemble joué : démarrage, Enclaves (`vtnet0`
 rattachée à `mgmt`, `edge` sans interface), API et interface web par le relais, parcours de la

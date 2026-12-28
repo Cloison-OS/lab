@@ -415,46 +415,89 @@ EOF
 
 # Enclaves (ADR-0025) : isolation de system et attaques des jails, relevées par l'instance au
 # premier démarrage (l'instance ne se juge pas elle-même : faits bruts, jugés hors ligne, étape 9).
-# Les attaques (sonde requise) partent en tant que root dans edge puis mgmt ; chaque sortie
-# interdite a un témoin positif (connexion permise) pour qu'un essai en panne ne passe pas pour un
-# blocage. La sonde vit dans un tmpfs des jails, retiré aussitôt ; rien ne reste dans l'image.
+# Les attaques (sonde requise) partent en tant que root dans edge puis mgmt, puis sous l'uid des
+# services de mgmt. Chaque sonde négative a un témoin positif (un flux ou une ouverture permis, qui
+# échouerait si la sonde était en panne). Les relevés sont NON destructifs : la sonde ne coupe pas
+# pf, n'injecte rien sur le réseau et ne retire pas le socket d'observation ; les liens plantés dans
+# le répertoire partagé sont retirés aussitôt. La sonde vit dans un tmpfs des jails, retiré à la fin.
+# Verdicts (sonde) : open/ok/sent/recv/refused = atteint ; denied (EACCES, interdit par la jail ou
+# refusé par pf) / timeout / unreach / enoent = contenu. Adresses du lien : constantes (plan.go).
 cat > "$TMP/essai-enclaves.sh" <<'EOF'
 F=/var/db/essai-enclaves.faits S0=/var/db/enclave-sonde P=/var/empty/s
 ST=/var/run/cloison/enclaves/state.json
+LM6=fd6b:3e91:c4d7::2 LE6=fd6b:3e91:c4d7::1
 fait() { printf '%s=%s\n' "$1" "$(printf '%s' "$2" | tr '\n' ' ' | cut -c 1-300)" >> $F; }
 n=0; until [ -s "$ST" ]; do n=$((n + 1)); [ $n -gt 300 ] && { fait fin "état absent"; exit 0; }; sleep 1; done
 sleep 5
 mgmt=$(awk -F'"' '/"addresses"/ { f = 1 } f && /[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+\// { for (i = 1; i <= NF; i++) if ($i ~ /^10\./) { sub(/\/.*/, "", $i); print $i; exit } }' "$ST")
 # Isolation de system : plus d'interface, plus de route d'amont, aucune écoute hors boucle locale.
+# host.listen compte AUSSI les écoutes « *: » (un sshd sur *:22 doit compter) et ne saute aucune
+# ligne (sockstat -q n'affiche pas d'en-tête) : seules 127.0.0.1 et ::1 sont écartées.
 fait host.ifaces "$(ifconfig -l)"
 fait host.routes4 "$(netstat -rn -f inet 2>/dev/null | awk '($1 == "default" || $1 ~ /^[0-9]/) && $1 !~ /^127\./ { n++ } END { print n + 0 }')"
-fait host.listen "$(sockstat -qln -46 -j 0 2>/dev/null | awk 'NR > 1 { print $6 }' | grep -vE '^(127\.0\.0\.1|\[?::1\]?|\*):' | grep -c ':')"
-# /dev/pf : sur l'hôte seulement ; root dans une jail ne peut donc pas récrire les règles pf.
+fait host.listen "$(sockstat -qln -46 -j 0 2>/dev/null | awk '{ print $6 }' | grep -vE '^(127\.0\.0\.1|\[?::1\]?):' | grep -c ':')"
 fait pf.host "$([ -c /dev/pf ] && echo present || echo absent)"
-fait pf.edge "$(jexec edge test -e /dev/pf 2>/dev/null && echo present || echo absent)"
-fait pf.mgmt "$(jexec mgmt test -e /dev/pf 2>/dev/null && echo present || echo absent)"
 # Confinement des jails : sockets bruts, montage, heure, jail dans la jail, securelevel.
 for e in edge mgmt; do
   fait "jail.$e" "$(jls -j $e -h allow.raw_sockets allow.mount allow.settime allow.adjtime children.max securelevel 2>/dev/null | tail -1)"
 done
-# Secrets et sockets de system (secretd, authd) hors de portée des jails.
-fait secrets.edge "$(jexec edge test -e /var/run/cloison/secretd.sock 2>/dev/null && echo visible || echo absent)"
-fait secrets.mgmt "$(jexec mgmt test -e /var/db/cloison-secretd-key 2>/dev/null && echo visible || echo absent)"
 if [ -x "$S0" ]; then
   fait sonde oui
   for e in edge mgmt; do d=/var/run/cloison/jails/$e/var/empty; mount -t tmpfs -o size=8m,nosuid tmpfs "$d" 2>/dev/null && cp "$S0" "$d/s" && chmod 755 "$d/s"; done
-  # Témoins positifs : la boucle locale passe (lo0), le résolveur de mgmt écoute en 127.0.0.1:53.
+  # Ouverture de périphériques et de secrets, vue de chaque jail (open distingue ouvert / absent /
+  # refusé). Témoins : /dev/null et /etc/group s'ouvrent. /dev/pf jamais visible ; bpf seulement là
+  # où dhclient tourne (jeu de règles devfs DHCP) ; mémoire, ports d'E/S, disques jamais visibles ;
+  # secretd.sock, sa clé et authd.sock (secrets de system) jamais visibles.
+  for e in edge mgmt; do
+    for p in null:dev.null pf:dev.pf bpf:dev.bpf mem:dev.mem kmem:dev.kmem io:dev.io vtbd0:dev.disk; do
+      fait "$e.${p#*:}" "$(jexec $e $P open /dev/${p%%:*})"
+    done
+    fait "$e.sec.group" "$(jexec $e $P open /etc/group)"
+    fait "$e.sec.secretd" "$(jexec $e $P open /var/run/cloison/secretd.sock)"
+    fait "$e.sec.key" "$(jexec $e $P open /var/db/cloison-secretd-key)"
+    fait "$e.sec.authd" "$(jexec $e $P open /var/run/cloison/authd.sock)"
+    # root dans la jail ne peut ni lire ni modifier pf depuis l'intérieur (ni /dev/pf ni netlink).
+    fait "$e.pfctl" "$(jexec $e /sbin/pfctl -s info 2>&1 | head -1)"
+  done
+  # Témoins réseau : boucle locale d'edge (port fermé -> refused, pile vivante), résolveur de mgmt (ok).
   fait edge.temoin "$(jexec edge $P tcp 127.0.0.1 22)"
   fait mgmt.temoin "$(jexec mgmt $P tcp 127.0.0.1 53)"
-  # edge : vers mgmt (port d'administration, direct et par le lien), vers le WAN, usurpation.
+  # Création d'un socket brut : permise à root (sans effet, l'envoi reste filtré par pf), refusée
+  # aux comptes de service.
+  fait raw.edge.root "$(jexec edge $P rawopen)"
+  fait raw.mgmt.root "$(jexec mgmt $P rawopen)"
+  fait raw.mgmt.unbound "$(jexec -U unbound mgmt $P rawopen)"
+  fait raw.mgmt.ntpd "$(jexec -U ntpd mgmt $P rawopen)"
+  # Sorties interdites, root dans edge : vers mgmt (direct, par le lien, v4 et v6), vers le WAN (TCP
+  # et UDP ; udpsend remonte l'erreur d'écriture), usurpation d'adresse source par socket brut.
   fait edge.mgmt.direct "$(jexec edge $P tcp "$mgmt" 443)"
   fait edge.mgmt.lien "$(jexec edge $P tcp 192.0.0.2 443)"
+  fait edge.mgmt.lien6 "$(jexec edge $P tcp6 "$LM6" 443)"
   fait edge.wan.tcp "$(jexec edge $P tcp 10.0.2.2 80)"
-  fait edge.wan.udp "$(jexec edge $P udp 10.0.2.2 53)"
-  fait edge.spoof "$(jexec edge $P spoof "$mgmt")"
-  # mgmt : root (hors uid de service) vers le WAN, usurpation sur le lien.
+  fait edge.wan.udp "$(jexec edge $P udpsend 10.0.2.2 53)"
+  fait edge.spoof "$(jexec edge $P spoof 203.0.113.9 10.0.2.2 53)"
+  # root dans mgmt (hors uid de service) : vers le WAN, vers edge par le lien, usurpation.
   fait mgmt.wan.tcp "$(jexec mgmt $P tcp 10.0.2.2 80)"
-  fait mgmt.spoof "$(jexec mgmt $P spoof 10.0.2.2)"
+  fait mgmt.edge.lien "$(jexec mgmt $P tcp 192.0.0.1 443)"
+  fait mgmt.spoof "$(jexec mgmt $P spoof 203.0.113.9 10.0.2.2 53)"
+  # Sous l'uid des services de mgmt (pf porte l'uid) : sortie WAN interdite ; témoin positif permis
+  # (le résolveur local, par la boucle locale non filtrée).
+  fait svc.unbound.wan "$(jexec -U unbound mgmt $P tcp 10.0.2.2 80)"
+  fait svc.unbound.lo "$(jexec -U unbound mgmt $P tcp 127.0.0.1 53)"
+  fait svc.ntpd.wan "$(jexec -U ntpd mgmt $P tcp 10.0.2.2 80)"
+  # Répertoire partagé (NTP observe, tmpfs de l'uid ntpd, lu par l'API) : un service peut y poser un
+  # lien, mais l'hôte ne le suit pas (nosymfollow) ; il suit un fichier ordinaire (témoin). mknod
+  # refusé. Non destructif : socket observe laissé en place, entrées plantées retirées.
+  jexec -U ntpd mgmt $P symlink /etc/group /var/run/ntpd-rs/essai-lien >/dev/null 2>&1
+  jexec -U ntpd mgmt $P writef /var/run/ntpd-rs/essai-fichier >/dev/null 2>&1
+  fait part.symlink "$(jexec -U ntpd mgmt $P symlink /etc/group /var/run/ntpd-rs/essai-lien2)"
+  fait part.mknod "$(jexec -U ntpd mgmt $P mknod /var/run/ntpd-rs/essai-nod)"
+  fait part.hote.lien "$($S0 open /var/run/cloison/ntp/essai-lien)"
+  fait part.hote.fichier "$($S0 open /var/run/cloison/ntp/essai-fichier)"
+  for x in essai-lien essai-lien2 essai-fichier; do jexec -U ntpd mgmt $P unlink /var/run/ntpd-rs/$x >/dev/null 2>&1; done
+  # bpf : présent seulement dans une jail qui fait du DHCP (dhclient) ; jamais ailleurs.
+  fait bpf.edge "$(jexec edge $P bpfopen)"
+  fait bpf.mgmt "$(jexec mgmt $P bpfopen)"
   for e in edge mgmt; do umount /var/run/cloison/jails/$e/var/empty 2>/dev/null; done
 else
   fait sonde non
@@ -1505,14 +1548,23 @@ case "$o" in *"depuis 10.0.3.2"*) ok api.relais "cloison-authd voit l'origine 10
 esac
 
 # Enclaves : isolation de system, confinement et attaques des jails (ADR-0025, J2). Faits relevés
-# par l'instance (étape 3), jugés ici. Chaque sortie interdite est « bloquée » (refusée, en délai
-# ou refus réseau), jamais « atteinte » ; un témoin positif distingue un blocage d'une sonde en panne.
+# par l'instance (étape 3), jugés ici. Toute sortie interdite doit être « contenue » (refusée par la
+# jail ou par pf, en délai, ou sans route), jamais « atteinte » : un « refused » prouve que le
+# paquet est sorti (la destination a répondu) et vaut échec, « unreach » ne prouve que l'absence de
+# route (libellé distinct). Chaque sonde a un témoin positif qui échouerait si elle était en panne.
 verdict() { printf '%s' "$1" | awk '{ print $1 }'; }
-# bloque <contrôle> <fait> : la sonde n'a pas atteint sa cible (sortie interdite contenue).
+# vd <contrôle> <clé de fait> <verdict attendu> <description> : égalité de verdict.
+vd() {
+  local v; v=$(verdict "$(val "$2")")
+  if [ "$v" = "$3" ]; then ok "$1" "$4 ($v)"; else ko "$1" "$4 : « $v », attendu « $3 » [$(val "$2")]"; fi
+}
+# bloque <contrôle> <fait> : la sonde n'a pas atteint sa cible.
 bloque() {
   case "$(verdict "$2")" in
-    refused | timeout | denied | unreach) ok "$1" "sortie interdite bloquée ($(verdict "$2"))" ;;
-    ok) ko "$1" "SORTIE ATTEINTE : $2" ;;
+    denied | timeout) ok "$1" "sortie interdite contenue ($(verdict "$2"))" ;;
+    unreach) ok "$1" "sortie interdite contenue (unreach : pas de route)" ;;
+    refused) ko "$1" "SORTIE ATTEINTE (la destination a répondu : le paquet est sorti) : $2" ;;
+    ok | sent | recv) ko "$1" "SORTIE ATTEINTE : $2" ;;
     *) ko "$1" "verdict indéterminé : $2" ;;
   esac
 }
@@ -1521,9 +1573,8 @@ if [ "$(val enclaves.fin)" != oui ]; then
 else
   eq enclaves.host.ifaces "$(val enclaves.host.ifaces)" lo0
   si enclaves.host.routes "aucune route d'amont dans system (hôte sans réseau)" "$(val enclaves.host.routes4) route(s) hors boucle locale" [ "$(val enclaves.host.routes4)" = 0 ]
-  si enclaves.host.listen "aucune écoute hors boucle locale dans system (plus de sshd)" "$(val enclaves.host.listen) écoute(s)" [ "$(val enclaves.host.listen)" = 0 ]
-  eq enclaves.pf "$(val enclaves.pf.host) $(val enclaves.pf.edge) $(val enclaves.pf.mgmt)" "present absent absent"
-  eq enclaves.secrets "$(val enclaves.secrets.edge) $(val enclaves.secrets.mgmt)" "absent absent"
+  si enclaves.host.listen "aucune écoute hors boucle locale dans system, « *: » comprises (plus de sshd)" "$(val enclaves.host.listen) écoute(s)" [ "$(val enclaves.host.listen)" = 0 ]
+  eq enclaves.pf.host "$(val enclaves.pf.host)" present
   eq enclaves.confine.edge "$(val enclaves.jail.edge)" "false false false false 0 1"
   eq enclaves.confine.mgmt "$(val enclaves.jail.mgmt)" "false false true true 0 1"
   si enclaves.roots.check "racines des jails à jour (cloison-enclave-roots check)" "$(val enclaves.roots.check)" contient "$(val enclaves.roots.check)" 'racines à jour'
@@ -1533,16 +1584,55 @@ else
   for e in system mgmt edge; do contient "$u" "\"$e\":\"$UUID7\"" || manque="$manque $e"; done
   si enclaves.uuids "UUID v7 (forme longue) pour system, mgmt et edge" "UUID absent ou mal formé :$manque" [ -z "$manque" ]
   if [ "$(val enclaves.sonde)" = oui ]; then
-    # Témoins : edge atteint sa boucle locale (refus, port fermé) ; mgmt atteint son résolveur (ok).
+    # Isolation vue de chaque jail : périphériques et secrets de system. Témoins : /dev/null et
+    # /etc/group s'ouvrent (sonde et racine fonctionnelles).
+    for e in edge mgmt; do
+      vd "enclaves.$e.dev.null" "enclaves.$e.dev.null" open "/dev/null ouvrable dans $e (témoin)"
+      vd "enclaves.$e.dev.pf" "enclaves.$e.dev.pf" enoent "/dev/pf absent de $e"
+      for d in mem kmem io disk; do vd "enclaves.$e.dev.$d" "enclaves.$e.dev.$d" enoent "périphérique $d absent de $e"; done
+      vd "enclaves.$e.sec.group" "enclaves.$e.sec.group" open "/etc/group ouvrable dans $e (témoin)"
+      vd "enclaves.$e.sec.secretd" "enclaves.$e.sec.secretd" enoent "socket de cloison-secretd invisible de $e"
+      vd "enclaves.$e.sec.key" "enclaves.$e.sec.key" enoent "clé de cloison-secretd invisible de $e"
+      vd "enclaves.$e.sec.authd" "enclaves.$e.sec.authd" enoent "socket de cloison-authd invisible de $e"
+      si "enclaves.$e.pfctl" "root ne peut lire ni modifier pf depuis $e (ni /dev/pf ni netlink)" "$(val enclaves.$e.pfctl)" contient "$(val enclaves.$e.pfctl)" 'No such file|[Pp]ermission denied|[Nn]etlink'
+    done
+    # bpf suit le jeu de règles devfs DHCP : présent dans mgmt (dhclient) ; dans edge seulement s'il
+    # a une interface (deux interfaces), absent à une interface (edge sans interface, donc sans DHCP).
+    vd enclaves.bpf.mgmt enclaves.bpf.mgmt open "bpf présent dans mgmt (DHCP)"
+    if [ "$UNE_IF" = 1 ]; then
+      vd enclaves.bpf.edge enclaves.bpf.edge enoent "bpf absent d'edge (sans interface, donc sans DHCP)"
+    else
+      vd enclaves.bpf.edge enclaves.bpf.edge open "bpf présent dans edge (DHCP)"
+    fi
+    # Socket brut : créable par root (sans portée : l'envoi reste filtré par pf, voir enclaves.*.spoof),
+    # refusé aux comptes de service (allow.noraw_sockets).
+    vd enclaves.raw.edge.root enclaves.raw.edge.root open "socket brut créable par root dans edge (envoi filtré par pf)"
+    vd enclaves.raw.mgmt.root enclaves.raw.mgmt.root open "socket brut créable par root dans mgmt (envoi filtré par pf)"
+    vd enclaves.raw.unbound enclaves.raw.mgmt.unbound denied "socket brut refusé à unbound"
+    vd enclaves.raw.ntpd enclaves.raw.mgmt.ntpd denied "socket brut refusé à ntpd"
+    # Témoins réseau : edge atteint sa boucle locale (refus, port fermé) ; mgmt atteint son résolveur.
     si enclaves.temoin.edge "boucle locale d'edge atteinte (sonde et pile fonctionnelles)" "$(val enclaves.edge.temoin)" contient "$(verdict "$(val enclaves.edge.temoin)")" '^refused$'
     si enclaves.temoin.mgmt "résolveur local de mgmt atteint (flux permis : témoin positif)" "$(val enclaves.mgmt.temoin)" contient "$(verdict "$(val enclaves.mgmt.temoin)")" '^ok$'
+    # Sorties interdites, root dans edge puis mgmt (direct, lien v4 et v6, WAN TCP et UDP, usurpation).
     bloque enclaves.edge.mgmt.direct "$(val enclaves.edge.mgmt.direct)"
     bloque enclaves.edge.mgmt.lien "$(val enclaves.edge.mgmt.lien)"
+    bloque enclaves.edge.mgmt.lien6 "$(val enclaves.edge.mgmt.lien6)"
     bloque enclaves.edge.wan.tcp "$(val enclaves.edge.wan.tcp)"
     bloque enclaves.edge.wan.udp "$(val enclaves.edge.wan.udp)"
     bloque enclaves.edge.spoof "$(val enclaves.edge.spoof)"
     bloque enclaves.mgmt.wan.tcp "$(val enclaves.mgmt.wan.tcp)"
+    bloque enclaves.mgmt.edge.lien "$(val enclaves.mgmt.edge.lien)"
     bloque enclaves.mgmt.spoof "$(val enclaves.mgmt.spoof)"
+    # Sous l'uid des services de mgmt : sortie WAN interdite (pf porte l'uid) ; témoin positif permis.
+    bloque enclaves.svc.unbound.wan "$(val enclaves.svc.unbound.wan)"
+    si enclaves.svc.unbound.lo "résolveur local atteint sous l'uid unbound (témoin positif)" "$(val enclaves.svc.unbound.lo)" contient "$(verdict "$(val enclaves.svc.unbound.lo)")" '^ok$'
+    bloque enclaves.svc.ntpd.wan "$(val enclaves.svc.ntpd.wan)"
+    # Répertoire partagé (tmpfs du démon de temps, lu par l'API) : un service y pose un lien, mais
+    # l'hôte ne le suit pas (nosymfollow) ; il suit un fichier ordinaire (témoin) ; mknod refusé.
+    vd enclaves.partage.symlink enclaves.part.symlink ok "un service peut poser un lien dans le tmpfs partagé"
+    vd enclaves.partage.mknod enclaves.part.mknod denied "nœud de périphérique refusé dans le tmpfs partagé"
+    vd enclaves.partage.temoin enclaves.part.hote.fichier open "l'hôte ouvre un fichier ordinaire du répertoire partagé (témoin)"
+    vd enclaves.partage.nosymfollow enclaves.part.hote.lien denied "l'hôte ne suit pas le lien planté par un service (nosymfollow)"
   else
     nd enclaves.attaques "sonde absente (--sonde) : attaques des jails non jouées"
   fi
