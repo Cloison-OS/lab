@@ -49,6 +49,12 @@
 #   --rapports <rép.>   répertoire des rapports (défaut : essais/ du banc, ESSAI_RAPPORTS)
 #   --cli <binaire>     CLI cloison pour Linux, binaire de test (étiquette e2e, -stdin), compilé
 #                       sur build0 ; sans elle, les contrôles de la CLI sont « non disponibles »
+#   --sonde <binaire>   sonde d'attaque des Enclaves (FreeBSD, construite hors dépôt) : posée dans
+#                       la VM sur un disque à part (ISO), jamais dans l'image. Sans elle, les
+#                       relevés de cloison-secretd en panne et les attaques des jails sont « non
+#                       disponibles »
+#   --une-interface     une seule interface (vtnet0, rattachée à mgmt, Enclave edge sans
+#                       interface) : sous-ensemble des contrôles (voir README)
 # Banc : LAB_BANC (défaut : celui du script) ; VM : ESSAI_VM (défaut essai) et <ESSAI_VM>-outil.
 # Dépôt build (liste des interpréteurs, certificat épinglé) : CLOISON_BUILD, défaut
 # ~/cloisonos/github/build. Ports du banc à partir de LAB_PORT_MIN (défaut 2322 ici).
@@ -126,19 +132,26 @@ PC_REFUS_ESPACES='espaces mal plac|refuse les espaces'
 usage() { sed -n '/^# Usage/,/^# ~\/cloisonos/p' "$0"; exit 2; }
 die() { echo "essai-image : ÉCHEC : $*" >&2; exit 1; }
 
-EXIGER_SIG=0 GARDER=0 SRC="" RAPPORTS=${ESSAI_RAPPORTS:-} CLI=""
+EXIGER_SIG=0 GARDER=0 SRC="" RAPPORTS=${ESSAI_RAPPORTS:-} CLI="" SONDE="" UNE_IF=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --exiger-signature) EXIGER_SIG=1; shift ;;
     --garder-vm) GARDER=1; shift ;;
     --rapports) [ $# -ge 2 ] || usage; RAPPORTS=$2; shift 2 ;;
     --cli) [ $# -ge 2 ] || usage; CLI=$(readlink -f "$2"); shift 2 ;;
+    --sonde) [ $# -ge 2 ] || usage; SONDE=$(readlink -f "$2"); shift 2 ;;
+    --une-interface) UNE_IF=1; shift ;;
     --totp-rfc6238) SRC=--totp; shift ;;   # auto-contrôle de la fonction totp (CI)
     -*) usage ;;
     *) [ -z "$SRC" ] || usage; SRC=$1; shift ;;
   esac
 done
 [ -n "$SRC" ] || usage
+
+# Interface d'administration dans l'image : vtnet1 (deux interfaces) ou vtnet0 (une seule, edge
+# sans interface). UUID de l'Enclave mgmt, relevé à l'API ouverte et revérifié après redémarrage.
+ADMIN_IF=vtnet1; [ "$UNE_IF" = 1 ] && ADMIN_IF=vtnet0
+MGMT_UUID=""
 
 # TOTP (RFC 6238, 6 chiffres, pas de 30 s) depuis une graine base32 : totp <graine> [heure]
 # [sha1|sha256|sha512], SHA-256 par défaut (cloison-totp, graine HMAC-SHA-256). La graine est
@@ -176,6 +189,7 @@ fi
 for t in qemu-img socat curl openssl xorriso sha256sum ssh ssh-keygen base32 timeout; do
   command -v "$t" >/dev/null || die "outil absent : $t"
 done
+[ -z "$SONDE" ] || [ -x "$SONDE" ] || die "sonde absente ou non exécutable : $SONDE"
 
 # Export : répertoire, ou qcow2 dans son répertoire.
 if [ -d "$SRC" ]; then
@@ -202,6 +216,18 @@ exec > >(exec tee -a "$OUT/journal.txt") 2>&1
 TMP=$(mktemp -d)
 T0=$(date +%s)
 step() { echo; echo "== [$(date -u +%H:%M:%S) +$(( $(date +%s) - T0 )) s] $*"; }
+
+# Disque de la sonde d'attaque des Enclaves : une image ISO (lecture seule) qui porte le binaire,
+# attachée à la VM comme disque supplémentaire (lab disks.extra) et jamais écrite dans l'image.
+# L'instance la monte (cd9660) et copie la sonde dans un tmpfs : rien n'en reste au disque.
+SONDE_QCOW=""
+if [ -n "$SONDE" ]; then
+  mkdir -p "$TMP/sonde-iso"
+  cp "$SONDE" "$TMP/sonde-iso/enclave-sonde"
+  xorriso -as mkisofs -quiet -V CLOISONSONDE -o "$TMP/sonde.iso" "$TMP/sonde-iso" 2>/dev/null
+  qemu-img convert -f raw -O qcow2 "$TMP/sonde.iso" "$TMP/sonde.qcow2"
+  SONDE_QCOW=$TMP/sonde.qcow2
+fi
 
 # Résultats : identifiant, état (réussi, échoué, non disponible), détail.
 R_ID=() R_ETAT=() R_DET=()
@@ -313,6 +339,10 @@ D=$LAB/vms/$VM
 rm -f "$D/disk.qcow2"
 cp "$QCOW" "$D/disk.qcow2"
 chmod 600 "$D/disk.qcow2"
+# Une seule interface : l'image rattache vtnet0 à mgmt, Enclave edge sans interface.
+[ "$UNE_IF" = 1 ] && : > "$D/single"
+# Disque de la sonde (ISO), attaché en lecture seule ; l'instance le monte et copie la sonde.
+[ -n "$SONDE_QCOW" ] && echo "sonde $SONDE_QCOW ro" > "$D/disks.extra"
 # Seed de l'essai : nom d'hôte, un fichier et une commande (Flex), une clé refusée à dessein
 # (ssh_pwauth, motif no_ssh) pour vérifier que le refus est journalisé.
 REFUS_ATTENDUS='key=ssh_pwauth reason=no_ssh'
@@ -325,9 +355,14 @@ F=/var/db/essai-secretd.faits S=/var/run/cloison/secretd.sock V=CLOISON-SECRETD/
 fait() { printf '%s=%s\n' "$1" "$(printf '%s' "$2" | tr '\n' ' ' | cut -c 1-300)" >> $F; }
 # demande <uid> <gid> <opération> : première ligne de la réponse, sous cette identité.
 demande() { printf '%s %s 0\n' $V "$3" | chroot -u "$1" -g "$2" -G "$2" / /usr/bin/nc -N -w 8 -U $S 2>&1 | head -n 1 | LC_ALL=C tr -cd '[:print:]'; }
-ip=$(ifconfig vtnet1 | awk '$1 == "inet" { print $2; exit }')
-# feuille : numéro de série du certificat servi à travers le relais, vide si l'API ne sert pas.
-feuille() { timeout 8 openssl s_client -connect "$ip:443" </dev/null 2>/dev/null | openssl x509 -noout -serial 2>/dev/null; }
+SONDE=/var/db/enclave-sonde API=/var/run/cloison/api/api.sock
+# mgmt : adresse d'administration servie par l'API, lue dans l'état des Enclaves (system n'a plus
+# d'interface : plus d'ifconfig vtnet1).
+mgmt=$(awk -F'"' '/"addresses"/ { f = 1 } f && /[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+\// { for (i = 1; i <= NF; i++) if ($i ~ /^10\./) { sub(/\/.*/, "", $i); print $i; exit } }' /var/run/cloison/enclaves/state.json)
+# feuille : numéro de série du certificat servi par l'API. system n'a plus de réseau : la sonde le
+# lit depuis le socket de l'API (en-tête PROXY v2 comme le relais, puis TLS). Vide si l'API ne sert
+# pas, ou si aucune sonde n'est posée (--sonde) ; les relevés de panne sont alors « non disponibles ».
+feuille() { [ -x "$SONDE" ] || return 0; out=$("$SONDE" tlsserial "$API" 10.0.3.2 "$mgmt" 2>/dev/null); case "$out" in "serial "*) echo "${out#serial }" ;; esac; }
 attendre() { n=0; until [ -n "$($1)" ]; do n=$((n + 1)); [ $n -gt 60 ] && return 1; sleep 1; done; }
 prete() { demande 600 600 API-CHAIN | grep ' OK '; }
 n=0; until grep -q 'event=console.firstboot.started' /var/log/auth.log; do n=$((n + 1)); [ $n -gt 900 ] && exit 1; sleep 1; done
@@ -350,20 +385,25 @@ l=""; for d in cloison-api cloison-secretd cloison-secretd-key; do
 fait lecture "${l# }"
 fait dataset "$(zfs list -H -o mounted,exec,setuid,mountpoint | awk '$4 == "/var/db/cloison-secretd-key" { print $1, $2, $3 }')"
 racine=$(sha256 -q /var/db/cloison-secretd/root.crt)
-# Panne : l'API sert toujours ; relancée pendant la panne, elle attend ; elle reprend seule.
-f1=$(feuille); fait feuille.avant "$f1"
-service cloison_secretd stop; sleep 1
-[ "$(feuille)" = "$f1" ] && fait panne.servie oui || fait panne.servie non
-service cloison_apid restart; sleep 4
-[ -z "$(feuille)" ] && fait panne.relance attend || fait panne.relance sert
-service cloison_secretd start
-attendre feuille; f2=$(feuille)
-if [ -n "$f2" ] && [ "$f2" != "$f1" ]; then fait reprise "nouveau certificat"; else fait reprise "« $f1 » puis « $f2 »"; fi
-# Tué net : daemon(8) le relance, l'API ne s'arrête pas.
-pid=$(pgrep -x cloison-secretd); kill -9 "$pid"
-[ "$(feuille)" = "$f2" ] && fait tue.servie oui || fait tue.servie non
-attendre prete; p2=$(pgrep -x cloison-secretd)
-if [ -n "$p2" ] && [ "$p2" != "$pid" ]; then fait tue.relance oui; else fait tue.relance non; fi
+# Panne : l'API sert toujours ; relancée pendant la panne, elle attend ; elle reprend seule. Les
+# relevés qui lisent le certificat servi (feuille) n'ont lieu qu'avec une sonde ; sinon « nd ».
+if [ -x "$SONDE" ]; then
+  f1=$(feuille); fait feuille.avant "$f1"
+  service cloison_secretd stop; sleep 1
+  { [ -n "$f1" ] && [ "$(feuille)" = "$f1" ]; } && fait panne.servie oui || fait panne.servie non
+  service cloison_apid restart; sleep 4
+  [ -z "$(feuille)" ] && fait panne.relance attend || fait panne.relance sert
+  service cloison_secretd start
+  attendre feuille; f2=$(feuille)
+  if [ -n "$f2" ] && [ "$f2" != "$f1" ]; then fait reprise "nouveau certificat"; else fait reprise "« $f1 » puis « $f2 »"; fi
+  # Tué net : daemon(8) le relance, l'API ne s'arrête pas.
+  pid=$(pgrep -x cloison-secretd); kill -9 "$pid"
+  { [ -n "$f2" ] && [ "$(feuille)" = "$f2" ]; } && fait tue.servie oui || fait tue.servie non
+  attendre prete; p2=$(pgrep -x cloison-secretd)
+  if [ -n "$p2" ] && [ "$p2" != "$pid" ]; then fait tue.relance oui; else fait tue.relance non; fi
+else
+  for k in feuille.avant panne.servie panne.relance reprise tue.servie tue.relance; do fait "$k" nd; done
+fi
 [ "$(sha256 -q /var/db/cloison-secretd/root.crt)" = "$racine" ] && fait racine stable || fait racine changée
 # Journal joint depuis le mode capacité, syslogd redémarré.
 service syslogd restart; sleep 2
@@ -372,6 +412,59 @@ b=$(grep -c 'event=secretd.operation' /var/log/auth.log)
 fait journal "$((b - a))"
 fait fin oui
 EOF
+
+# Enclaves (ADR-0025) : isolation de system et attaques des jails, relevées par l'instance au
+# premier démarrage (l'instance ne se juge pas elle-même : faits bruts, jugés hors ligne, étape 9).
+# Les attaques (sonde requise) partent en tant que root dans edge puis mgmt ; chaque sortie
+# interdite a un témoin positif (connexion permise) pour qu'un essai en panne ne passe pas pour un
+# blocage. La sonde vit dans un tmpfs des jails, retiré aussitôt ; rien ne reste dans l'image.
+cat > "$TMP/essai-enclaves.sh" <<'EOF'
+F=/var/db/essai-enclaves.faits S0=/var/db/enclave-sonde P=/var/empty/s
+ST=/var/run/cloison/enclaves/state.json
+fait() { printf '%s=%s\n' "$1" "$(printf '%s' "$2" | tr '\n' ' ' | cut -c 1-300)" >> $F; }
+n=0; until [ -s "$ST" ]; do n=$((n + 1)); [ $n -gt 300 ] && { fait fin "état absent"; exit 0; }; sleep 1; done
+sleep 5
+mgmt=$(awk -F'"' '/"addresses"/ { f = 1 } f && /[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+\// { for (i = 1; i <= NF; i++) if ($i ~ /^10\./) { sub(/\/.*/, "", $i); print $i; exit } }' "$ST")
+# Isolation de system : plus d'interface, plus de route d'amont, aucune écoute hors boucle locale.
+fait host.ifaces "$(ifconfig -l)"
+fait host.routes4 "$(netstat -rn -f inet 2>/dev/null | awk '($1 == "default" || $1 ~ /^[0-9]/) && $1 !~ /^127\./ { n++ } END { print n + 0 }')"
+fait host.listen "$(sockstat -qln -46 -j 0 2>/dev/null | awk 'NR > 1 { print $6 }' | grep -vE '^(127\.0\.0\.1|\[?::1\]?|\*):' | grep -c ':')"
+# /dev/pf : sur l'hôte seulement ; root dans une jail ne peut donc pas récrire les règles pf.
+fait pf.host "$([ -c /dev/pf ] && echo present || echo absent)"
+fait pf.edge "$(jexec edge test -e /dev/pf 2>/dev/null && echo present || echo absent)"
+fait pf.mgmt "$(jexec mgmt test -e /dev/pf 2>/dev/null && echo present || echo absent)"
+# Confinement des jails : sockets bruts, montage, heure, jail dans la jail, securelevel.
+for e in edge mgmt; do
+  fait "jail.$e" "$(jls -j $e -h allow.raw_sockets allow.mount allow.settime allow.adjtime children.max securelevel 2>/dev/null | tail -1)"
+done
+# Secrets et sockets de system (secretd, authd) hors de portée des jails.
+fait secrets.edge "$(jexec edge test -e /var/run/cloison/secretd.sock 2>/dev/null && echo visible || echo absent)"
+fait secrets.mgmt "$(jexec mgmt test -e /var/db/cloison-secretd-key 2>/dev/null && echo visible || echo absent)"
+if [ -x "$S0" ]; then
+  fait sonde oui
+  for e in edge mgmt; do d=/var/run/cloison/jails/$e/var/empty; mount -t tmpfs -o size=8m,nosuid tmpfs "$d" 2>/dev/null && cp "$S0" "$d/s" && chmod 755 "$d/s"; done
+  # Témoins positifs : la boucle locale passe (lo0), le résolveur de mgmt écoute en 127.0.0.1:53.
+  fait edge.temoin "$(jexec edge $P tcp 127.0.0.1 22)"
+  fait mgmt.temoin "$(jexec mgmt $P tcp 127.0.0.1 53)"
+  # edge : vers mgmt (port d'administration, direct et par le lien), vers le WAN, usurpation.
+  fait edge.mgmt.direct "$(jexec edge $P tcp "$mgmt" 443)"
+  fait edge.mgmt.lien "$(jexec edge $P tcp 192.0.0.2 443)"
+  fait edge.wan.tcp "$(jexec edge $P tcp 10.0.2.2 80)"
+  fait edge.wan.udp "$(jexec edge $P udp 10.0.2.2 53)"
+  fait edge.spoof "$(jexec edge $P spoof "$mgmt")"
+  # mgmt : root (hors uid de service) vers le WAN, usurpation sur le lien.
+  fait mgmt.wan.tcp "$(jexec mgmt $P tcp 10.0.2.2 80)"
+  fait mgmt.spoof "$(jexec mgmt $P spoof 10.0.2.2)"
+  for e in edge mgmt; do umount /var/run/cloison/jails/$e/var/empty 2>/dev/null; done
+else
+  fait sonde non
+fi
+# Racines des jails à jour (l'outil se reconstruit à part et compare) ; UUID tirés par l'instance.
+fait roots.check "$(/usr/local/libexec/cloison-enclave-roots check 2>&1 | tail -1)"
+fait uuids "$(tr -d ' \n' < /var/db/cloison-init/enclave-ids.json 2>/dev/null)"
+fait fin oui
+EOF
+
 cat > "$D/seed/user-data" <<EOF
 #cloud-config
 hostname: $HOTE
@@ -394,39 +487,51 @@ write_files:
     permissions: "0700"
     content: |
       reglage() { echo "\$1" >> /etc/rc.conf.d/cloison_apid; service cloison_apid restart; }
-      # Résolveurs DoT et serveurs NTS de l'image : routes d'hôte vers un lien où personne ne
-      # répond (ARP), donc un amont muet et non un refus.
-      amont() {
-        sed -n 's/^ *forward-addr: \([0-9a-f.:]*\)@.*/\1/p' /var/unbound/unbound.conf
-        awk '/ntp/ && \$1 ~ /^[0-9a-f.:]+\$/ && \$1 !~ /^(127|::1)/ { print \$1 }' /etc/hosts
-      }
-      famille() { case "\$1" in *:*) echo -6 ;; *) echo -4 ;; esac; }
-      for a in \$(amont); do route -q add \$(famille \$a) -host \$a -interface vtnet0; done
-      service local_unbound restart
-      service ntp_daemon stop; sleep 2; service ntp_daemon start
+      # Les résolveurs DoT et les serveurs NTS sortent par l'Enclave edge. Couper sa route par
+      # défaut rend l'amont muet (et non refusé), le résolveur local de mgmt restant en place.
+      # system n'a plus d'interface : on agit dans la jail edge (ADR-0025). Une seule interface
+      # (edge sans interface) : pas d'amont à couper, l'essai de l'étape 10 est écarté.
+      # La racine minimale d'edge n'a que route(8), pas netstat : on lit la passerelle par route.
+      wan=\$(jexec edge /sbin/ifconfig -l 2>/dev/null | tr ' ' '\n' | grep -vE '^(lo|epair)' | head -1)
+      [ -n "\$wan" ] || exit 0
+      gw4=\$(jexec edge /sbin/route -n get default 2>/dev/null | awk '/gateway:/ { print \$2 }')
+      couper() { jexec edge /sbin/route -q delete default 2>/dev/null; }
+      retablir() { [ -n "\$gw4" ] && jexec edge /sbin/route -q add default "\$gw4" 2>/dev/null; }
+      # Redémarrage du résolveur et du démon de temps : vide le cache et force une re-résolution,
+      # pour que la panne d'amont se voie sans attendre l'expiration du nom sondé.
+      couper
+      service cloison_unbound restart
+      service cloison_ntp stop; sleep 2; service cloison_ntp start
       sleep 1080
-      for a in \$(amont); do route -q delete \$(famille \$a) -host \$a; done
-      service local_unbound restart
-      service ntp_daemon stop; sleep 2; service ntp_daemon start
+      retablir
+      service cloison_unbound restart
+      service cloison_ntp stop; sleep 2; service cloison_ntp start
       sleep 420
-      service local_unbound stop
+      service cloison_unbound stop
       sleep 260
-      service local_unbound start
+      service cloison_unbound start
       sleep 60
-      service ntp_daemon stop
+      service cloison_ntp stop
       sleep 260
-      service ntp_daemon start
+      service cloison_ntp start
       sleep 60
       reglage cloison_apid_status_unhealthy_code=200
-      service local_unbound stop
+      service cloison_unbound stop
       sleep 260
       reglage cloison_apid_status_public=false
   - path: /var/db/essai-secretd.sh
     permissions: "0700"
     content: |
 $(sed 's/^/      /' "$TMP/essai-secretd.sh")
+  - path: /var/db/essai-enclaves.sh
+    permissions: "0700"
+    content: |
+$(sed 's/^/      /' "$TMP/essai-enclaves.sh")
 runcmd:
+  # Sonde posée par le disque ISO attaché (si --sonde) : copiée dans un tmpfs, jamais dans l'image.
+  - [/bin/sh, -c, "d=/dev/iso9660/CLOISONSONDE; [ -e \$d ] && { mount -t cd9660 \$d /mnt && cp /mnt/enclave-sonde /var/db/enclave-sonde && chmod 755 /var/db/enclave-sonde; umount /mnt; }; true"]
   - [/usr/sbin/daemon, -f, /bin/sh, /var/db/essai-secretd.sh]
+  - [/usr/sbin/daemon, -f, /bin/sh, /var/db/essai-enclaves.sh]
   - [/bin/sh, -c, "echo $IID > /var/db/essai-image.runcmd"]
 EOF
 lab seed "$VM" >/dev/null
@@ -487,9 +592,9 @@ BOOT=$CONSOLE_TEXTE
 PRET='CloisonOS (Flex|Locked) [^ ]+ is ready'
 si console.pret "$(printf '%s' "$BOOT" | grep -Eo "$PRET" | tail -1)" "écran final absent" contient "$BOOT" "$PRET"
 si console.nom "$HOTE (seed), écran final" "écran final sans le nom du seed $HOTE" contient "$BOOT" "$HOTE +vtnet0 "
-MGMT=$(printf '%s' "$BOOT" | sed -n 's/.*vtnet1 \([0-9.]*\).*/\1/p' | tail -1)
-if [ -n "$MGMT" ]; then ok console.mgmt "vtnet1 $MGMT"
-else ko console.mgmt "adresse de vtnet1 absente de l'écran final"; MGMT=10.0.3.15; fi
+MGMT=$(printf '%s' "$BOOT" | sed -n "s/.*$ADMIN_IF \([0-9.]*\).*/\1/p" | tail -1)
+if [ -n "$MGMT" ]; then ok console.mgmt "$ADMIN_IF $MGMT"
+else ko console.mgmt "adresse de $ADMIN_IF absente de l'écran final"; MGMT=10.0.3.15; fi
 # Événements d'audit de cloison-init écrits sur la console : refus et alertes.
 inattendus=$(printf '%s' "$BOOT" | grep -a 'cloison-init' | grep -E '\.refused|level=alert|result=(partial|refused)' |
   grep -vF "$REFUS_ATTENDUS" || true)
@@ -959,6 +1064,36 @@ if [ "$API_VUE" = 1 ] && [ -n "$ADMIN" ]; then
     else ko admin.api.automatic "$c $(head -c 160 "$TMP/corps")"; fi
     erreur admin.api.designation "$(printf 'Authorization: Bearer %s\n' "$TOK" | requete "$MGMT" GET "$API_PREFIX/enclaves/edge/automatic" -H @-)" 404 not_found
     erreur admin.api.reserve "$(printf 'Authorization: Bearer %s\n' "$TOK" | requete "$MGMT" GET "$API_PREFIX/enclaves/automatic/automatic" -H @-)" 400 reserved_name
+    # Enclaves et interfaces en lecture seule (A46, cloisonos#38) : conformes à l'état réel.
+    # Le jeton passe par un tube (-H @-), jamais par la ligne de commande.
+    bearer() { printf 'Authorization: Bearer %s\n' "$TOK" | requete "$MGMT" GET "$1" -H @-; }
+    c=$(bearer "$API_PREFIX/enclaves")
+    if [ "$c" = 200 ] && grep -q '"name":"system"' "$TMP/corps" && grep -q '"name":"mgmt"' "$TMP/corps" && grep -q '"name":"edge"' "$TMP/corps"; then
+      ok admin.api.enclaves "200 : system, mgmt, edge"
+    else ko admin.api.enclaves "$c $(head -c 160 "$TMP/corps")"; fi
+    c=$(bearer "$API_PREFIX/enclaves/mgmt")
+    MGMT_UUID=$(sed -n 's/.*"uuid":"\([0-9a-f-]*\)".*/\1/p' "$TMP/corps" | head -1)
+    if [ "$c" = 200 ] && grep -q '"name":"mgmt"' "$TMP/corps" && grep -q '"state":"up"' "$TMP/corps"; then
+      ok admin.api.enclave "mgmt : état up, UUID ${MGMT_UUID:-?}"
+    else ko admin.api.enclave "$c $(head -c 160 "$TMP/corps")"; fi
+    if [ -n "$MGMT_UUID" ]; then
+      c=$(bearer "$API_PREFIX/enclaves/$MGMT_UUID")
+      if [ "$c" = 200 ] && grep -q '"name":"mgmt"' "$TMP/corps"; then ok admin.api.enclave.uuid "mgmt désignée par son UUID : 200"
+      else ko admin.api.enclave.uuid "$c $(head -c 120 "$TMP/corps")"; fi
+    fi
+    c=$(bearer "$API_PREFIX/interfaces")
+    if [ "$c" = 200 ] && grep -q "\"name\":\"$ADMIN_IF\"" "$TMP/corps"; then ok admin.api.interfaces "200 : $ADMIN_IF présent"
+    else ko admin.api.interfaces "$c $(head -c 200 "$TMP/corps")"; fi
+    c=$(bearer "$API_PREFIX/interfaces/$ADMIN_IF")
+    IF_UUID=$(sed -n 's/.*"uuid":"\([0-9a-f-]*\)".*/\1/p' "$TMP/corps" | head -1)
+    if [ "$c" = 200 ] && grep -q '"name":"mgmt"' "$TMP/corps" && grep -q "$MGMT" "$TMP/corps"; then
+      ok admin.api.interface "$ADMIN_IF : Enclave mgmt, adresse $MGMT"
+    else ko admin.api.interface "$c $(head -c 200 "$TMP/corps")"; fi
+    if [ -n "$IF_UUID" ]; then
+      c=$(bearer "$API_PREFIX/interfaces/$IF_UUID")
+      if [ "$c" = 200 ] && grep -q "\"name\":\"$ADMIN_IF\"" "$TMP/corps"; then ok admin.api.interface.uuid "interface désignée par son UUID : 200"
+      else ko admin.api.interface.uuid "$c $(head -c 120 "$TMP/corps")"; fi
+    fi
     eq admin.api.logout "$(printf 'Authorization: Bearer %s\n' "$TOK" | requete "$MGMT" DELETE "$API_PREFIX/session" -H @-)" 204
     erreur admin.api.status.ferme "$(printf 'Authorization: Bearer %s\n' "$TOK" | requete "$MGMT" GET "$API_PREFIX/status" -H @-)" 401 invalid_token
   fi
@@ -974,6 +1109,17 @@ if [ "$API_VUE" = 1 ] && [ -n "$ADMIN" ]; then
     si admin.cli.whoami "cloison whoami : $ADMIN" "code $rc : $(printf '%s' "$o" | tail -1)" contient "$o" "$ADMIN"
     o=$(cli status) && rc=0 || rc=$?
     si admin.cli.status "cloison status : $(printf '%s' "$o" | head -1)" "code $rc : $(printf '%s' "$o" | tail -1)" [ "$rc" = 0 ]
+    # Enclaves et interfaces par la CLI (A46, cloisonos#38).
+    o=$(cli enclave list) && rc=0 || rc=$?
+    if [ "$rc" = 0 ] && contient "$o" system && contient "$o" mgmt && contient "$o" edge; then ok admin.cli.enclaves "cloison enclave list : system, mgmt, edge"
+    else ko admin.cli.enclaves "code $rc : $(printf '%s' "$o" | tr '\n' ' ' | cut -c1-140)"; fi
+    o=$(cli enclave show mgmt) && rc=0 || rc=$?
+    si admin.cli.enclave "cloison enclave show mgmt" "code $rc : $(printf '%s' "$o" | tail -1)" contient "$o" mgmt
+    o=$(cli interface list) && rc=0 || rc=$?
+    if [ "$rc" = 0 ] && contient "$o" "$ADMIN_IF"; then ok admin.cli.interfaces "cloison interface list : $ADMIN_IF"
+    else ko admin.cli.interfaces "code $rc : $(printf '%s' "$o" | tr '\n' ' ' | cut -c1-140)"; fi
+    o=$(cli interface show "$ADMIN_IF") && rc=0 || rc=$?
+    si admin.cli.interface "cloison interface show $ADMIN_IF : $MGMT" "code $rc : $(printf '%s' "$o" | tail -1)" contient "$o" "$MGMT"
     o=$(cli -public status) && rc=0 || rc=$?
     si admin.cli.public "cloison -public status : $(printf '%s' "$o" | tr '\n' ' ')" "code $rc : $(printf '%s' "$o" | tail -1)" [ "$rc" = 0 ]
     o=$(cli logout) && rc=0 || rc=$?
@@ -1249,6 +1395,24 @@ if [ -d "$R/$SD" ]; then
   v secretd.alertes "$(grep -a 'cloison-secretd\[' "$R/var/log/auth.log" | grep 'level=alert' | grep -v 'event=secretd.refused ' | sed 's/^.*event=/event=/' | head -3 | tr '\n' ';')"
 fi
 v relais.origine "$(grep -a 'cloison-authd' "$R/var/log/auth.log" "$R/var/log/messages" 2>/dev/null | grep -Eo 'depuis [0-9.]+' | sort -u | tr '\n' ' ')"
+
+# Enclaves (ADR-0025) : faits relevés par l'instance (isolation, attaques, racines), jugés ici.
+sed 's/^/V|enclaves./; s/=/|/' "$R/var/db/essai-enclaves.faits" 2>/dev/null
+# Aucun UUID, bail, état ni ancre livré dans l'image (généralisation) : contrôle sur l'export.
+x=""
+[ -e "$F/var/db/cloison-init/enclave-ids.json" ] && x="$x enclave-ids"
+[ -e "$F/var/db/cloison-init/interfaces.json" ] && x="$x interfaces.json"
+[ -n "$(ls -A "$F/var/run/cloison/enclaves" 2>/dev/null)" ] && x="$x etat"
+ls "$F"/var/db/dhclient/leases.* "$F"/var/db/dhclient/*.leases 2>/dev/null | grep -q . && x="$x bail"
+[ -n "$(ls -A "$F/var/db/cloison-unbound/data" 2>/dev/null)" ] && x="$x ancre-data"
+[ -z "$x" ] && r enclaves.export réussi "aucun UUID, bail, état ni ancre dans l'export" || r enclaves.export échoué "restes :$x"
+# UUID : présents sur l'instance (tirés au premier démarrage, forme longue v7).
+v enclaves.uuids.instance "$(tr -d ' \n' < "$R/var/db/cloison-init/enclave-ids.json" 2>/dev/null)"
+# Racines des jails présentes dans l'image (build#27).
+roots=/usr/local/share/cloison/enclaves
+[ -d "$R$roots/mgmt" ] && [ -d "$R$roots/edge" ] &&
+  r enclaves.roots réussi "racines mgmt ($(find "$R$roots/mgmt" -type f 2>/dev/null | wc -l | tr -d ' ') f.) et edge ($(find "$R$roots/edge" -type f 2>/dev/null | wc -l | tr -d ' ') f.)" ||
+  r enclaves.roots échoué "racines absentes sous $roots"
 EOF
 } > "$TMP/hors-ligne.sh"
 outil 'doas sh -s' < "$TMP/hors-ligne.sh" > "$TMP/hors-ligne.out" || true
@@ -1320,10 +1484,17 @@ else
   eq secretd.operations "$(for op in KEK DEK CA-KEY SIGN; do val "secretd.op.$op"; done | sort -u)" "$R_OP"
   eq secretd.lecture "$(val secretd.lecture)" cloison-api
   eq secretd.dataset "$(val secretd.dataset)" "yes off off"
-  eq secretd.panne.servie "$(val secretd.panne.servie)" oui
-  eq secretd.panne.relance "$(val secretd.panne.relance)" attend
-  eq secretd.reprise "$(val secretd.reprise)" "nouveau certificat"
-  eq secretd.tue "$(val secretd.tue.servie) $(val secretd.tue.relance)" "oui oui"
+  # Relevés qui lisent le certificat servi (feuille) : « non disponibles » sans sonde (--sonde).
+  if [ "$(val secretd.reprise)" = nd ]; then
+    for k in secretd.panne.servie secretd.panne.relance secretd.reprise secretd.tue; do
+      nd "$k" "feuille non lue : sonde absente (--sonde)"
+    done
+  else
+    eq secretd.panne.servie "$(val secretd.panne.servie)" oui
+    eq secretd.panne.relance "$(val secretd.panne.relance)" attend
+    eq secretd.reprise "$(val secretd.reprise)" "nouveau certificat"
+    eq secretd.tue "$(val secretd.tue.servie) $(val secretd.tue.relance)" "oui oui"
+  fi
   eq secretd.racine "$(val secretd.racine)" stable
   si secretd.journal "audit écrit après un redémarrage de syslogd" "$(val secretd.journal) ligne(s)" [ "$(val secretd.journal)" = 1 ]
   si secretd.alertes "aucune alerte hors des refus provoqués" "$(val secretd.alertes)" [ -z "$(val secretd.alertes)" ]
@@ -1332,6 +1503,50 @@ o=$(val relais.origine)
 case "$o" in *"depuis 10.0.3.2"*) ok api.relais "cloison-authd voit l'origine 10.0.3.2 (en-tête PROXY v2 du relais)" ;;
   *) if [ "$API_VUE" = 1 ]; then ko api.relais "origine non journalisée ($o)"; else nd api.relais "pas de requête"; fi ;;
 esac
+
+# Enclaves : isolation de system, confinement et attaques des jails (ADR-0025, J2). Faits relevés
+# par l'instance (étape 3), jugés ici. Chaque sortie interdite est « bloquée » (refusée, en délai
+# ou refus réseau), jamais « atteinte » ; un témoin positif distingue un blocage d'une sonde en panne.
+verdict() { printf '%s' "$1" | awk '{ print $1 }'; }
+# bloque <contrôle> <fait> : la sonde n'a pas atteint sa cible (sortie interdite contenue).
+bloque() {
+  case "$(verdict "$2")" in
+    refused | timeout | denied | unreach) ok "$1" "sortie interdite bloquée ($(verdict "$2"))" ;;
+    ok) ko "$1" "SORTIE ATTEINTE : $2" ;;
+    *) ko "$1" "verdict indéterminé : $2" ;;
+  esac
+}
+if [ "$(val enclaves.fin)" != oui ]; then
+  nd enclaves "relevés des Enclaves absents (instance sans le rôle, ou premier démarrage interrompu)"
+else
+  eq enclaves.host.ifaces "$(val enclaves.host.ifaces)" lo0
+  si enclaves.host.routes "aucune route d'amont dans system (hôte sans réseau)" "$(val enclaves.host.routes4) route(s) hors boucle locale" [ "$(val enclaves.host.routes4)" = 0 ]
+  si enclaves.host.listen "aucune écoute hors boucle locale dans system (plus de sshd)" "$(val enclaves.host.listen) écoute(s)" [ "$(val enclaves.host.listen)" = 0 ]
+  eq enclaves.pf "$(val enclaves.pf.host) $(val enclaves.pf.edge) $(val enclaves.pf.mgmt)" "present absent absent"
+  eq enclaves.secrets "$(val enclaves.secrets.edge) $(val enclaves.secrets.mgmt)" "absent absent"
+  eq enclaves.confine.edge "$(val enclaves.jail.edge)" "false false false false 0 1"
+  eq enclaves.confine.mgmt "$(val enclaves.jail.mgmt)" "false false true true 0 1"
+  si enclaves.roots.check "racines des jails à jour (cloison-enclave-roots check)" "$(val enclaves.roots.check)" contient "$(val enclaves.roots.check)" 'racines à jour'
+  u=$(val enclaves.uuids.instance)
+  UUID7='[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}'
+  manque=""
+  for e in system mgmt edge; do contient "$u" "\"$e\":\"$UUID7\"" || manque="$manque $e"; done
+  si enclaves.uuids "UUID v7 (forme longue) pour system, mgmt et edge" "UUID absent ou mal formé :$manque" [ -z "$manque" ]
+  if [ "$(val enclaves.sonde)" = oui ]; then
+    # Témoins : edge atteint sa boucle locale (refus, port fermé) ; mgmt atteint son résolveur (ok).
+    si enclaves.temoin.edge "boucle locale d'edge atteinte (sonde et pile fonctionnelles)" "$(val enclaves.edge.temoin)" contient "$(verdict "$(val enclaves.edge.temoin)")" '^refused$'
+    si enclaves.temoin.mgmt "résolveur local de mgmt atteint (flux permis : témoin positif)" "$(val enclaves.mgmt.temoin)" contient "$(verdict "$(val enclaves.mgmt.temoin)")" '^ok$'
+    bloque enclaves.edge.mgmt.direct "$(val enclaves.edge.mgmt.direct)"
+    bloque enclaves.edge.mgmt.lien "$(val enclaves.edge.mgmt.lien)"
+    bloque enclaves.edge.wan.tcp "$(val enclaves.edge.wan.tcp)"
+    bloque enclaves.edge.wan.udp "$(val enclaves.edge.wan.udp)"
+    bloque enclaves.edge.spoof "$(val enclaves.edge.spoof)"
+    bloque enclaves.mgmt.wan.tcp "$(val enclaves.mgmt.wan.tcp)"
+    bloque enclaves.mgmt.spoof "$(val enclaves.mgmt.spoof)"
+  else
+    nd enclaves.attaques "sonde absente (--sonde) : attaques des jails non jouées"
+  fi
+fi
 
 # 10. Route d'état : panne et réglages (A38.2, cloisonos#57) ------------------------------------
 # L'instance n'a ni SSH ni shell, et cloison-init n'applique qu'un seed par instance : le seed de
@@ -1363,11 +1578,19 @@ detail_session() {
 }
 # cli_publique : cloison -public status ; sortie dans o, code dans rc.
 cli_publique() { o=$(cli -fingerprint "$RFP" -public status) && rc=0 || rc=$?; }
-if [ "$API_VUE" = 1 ] && [ -n "$ADMIN" ]; then
+if [ "$API_VUE" = 1 ] && [ -n "$ADMIN" ] && [ "$UNE_IF" != 1 ]; then
   step "Route d'état : panne du résolveur et réglages de l'exploitant"
   CONSOLE_POS=$(stat -c %s "$D/serial.log")
   lab start "$VM"
   console_attendre "$PC_INVITE_LOGIN" 600 || ko etat.demarrage "invite de connexion absente après 10 min"
+  # UUID des Enclaves stables après redémarrage (A46) : mgmt garde l'UUID relevé au premier boot.
+  if [ -n "$MGMT_UUID" ]; then
+    detail_session
+    u=$(printf 'Authorization: Bearer %s\n' "$TOK" | requete "$MGMT" GET "$API_PREFIX/enclaves/mgmt" -H @- >/dev/null; sed -n 's/.*"uuid":"\([0-9a-f-]*\)".*/\1/p' "$TMP/corps" | head -1)
+    printf 'Authorization: Bearer %s\n' "$TOK" | requete "$MGMT" DELETE "$API_PREFIX/session" -H @- >/dev/null; TOK=""
+    if [ "$u" = "$MGMT_UUID" ]; then ok enclaves.uuids.stables "UUID de mgmt inchangé après redémarrage ($u)"
+    else ko enclaves.uuids.stables "avant « $MGMT_UUID », après « $u »"; fi
+  fi
   # Amont coupé dès le démarrage : tout est degraded, et toute réponse reste 200 pendant 16 min
   # (au-delà des anciens délais de 2 et 15 min).
   if attendre_etat '^200 .*"status":"degraded".*"dns":"degraded","ntp":"degraded"' 120; then
@@ -1449,6 +1672,9 @@ if [ "$API_VUE" = 1 ] && [ -n "$ADMIN" ]; then
   fi
   TOK=""
   eq etat.arret "$(lab stop "$VM")" "arrêtée"
+elif [ "$UNE_IF" = 1 ]; then
+  nd etat.reglages "une seule interface : essai de la route d'état (panne d'amont) écarté (pas d'Enclave edge à couper)"
+  nd enclaves.uuids.stables "redémarrage non joué à une interface"
 else
   nd etat.reglages "compte d'administration non créé"
 fi

@@ -66,7 +66,27 @@ bin/essai-image exports/CloisonOS-Flex-<version>      # ou le chemin du qcow2
 bin/essai-image --exiger-signature --garder-vm exports/CloisonOS-Flex-<version>
 bin/essai-image --rapports ~/cloisonos/lab/essais exports/…   # rapport hors du banc courant (worktree)
 bin/essai-image --cli ./cloison-linux-e2e exports/…           # avec la CLI (binaire de test, étiquette e2e)
+bin/essai-image --sonde ./enclave-sonde exports/…             # avec la sonde d'attaque des Enclaves
+bin/essai-image --une-interface --cli … --sonde … exports/…  # cas à une seule interface (vtnet0)
 ```
+
+**Enclaves par défaut (J2, ADR-0025, révision du 2026-12-28).** L'image bascule au premier
+démarrage sur les Enclaves : `system` (l'hôte) n'a plus d'interface, de route ni de port ouvert ;
+les interfaces passent dans les jails VNET `mgmt` (administration, `vtnet1`) et `edge` (WAN,
+`vtnet0`), reliées par un lien `epair` interne. L'essai piloté de l'extérieur reste identique en
+surface — l'API est servie par le relais de `mgmt`, redirigé par QEMU sur `127.0.0.1` — mais les
+relevés faits **dans** l'instance passent désormais par les jails :
+
+- le certificat servi (relevés de `cloison-secretd` en panne) est lu depuis `system`, qui n'a plus
+  de réseau, par la **sonde** (`--sonde`) : en-tête PROXY v2 comme le relais, puis TLS sur le socket
+  de l'API. Sans sonde, ces relevés sont « non disponibles » ;
+- la panne d'amont (étape 8) est provoquée **dans la jail `edge`** (route par défaut retirée), les
+  services `cloison_unbound` et `cloison_ntp` étant arrêtés et relancés dans `mgmt` ;
+- **`--sonde <binaire>`** : sonde d'attaque des Enclaves (FreeBSD, construite hors dépôt), posée
+  dans la VM sur un disque ISO à part, montée puis copiée dans un tmpfs — jamais dans l'image ;
+- **`--une-interface`** : l'image ne reçoit qu'une interface (`vtnet0`, rattachée à `mgmt`, `edge`
+  sans interface). L'essai joue le sous-ensemble utile (voir ci-dessous) ; l'étape 8 (panne
+  d'amont) est écartée, faute d'Enclave `edge` à couper.
 
 1. **Intégrité** : `SHA256SUMS` vérifié ; `SHA256SUMS.p7s` vérifiée si elle est là, avec le certificat épinglé dans le README du dépôt `build` (sinon « image NON SIGNÉE », non bloquant sans `--exiger-signature`). L'export n'est jamais modifié : la VM tourne sur une copie, l'examen l'attache en lecture seule, son empreinte est revérifiée à la fin.
 2. **Premier démarrage** : VM `essai` sur la copie, seed NoCloud propre à l'essai (`instance-id` et nom d'hôte tirés au hasard, `write_files` et `runcmd` témoins, `ssh_pwauth` refusé à dessein). Écran final (nom d'hôte du seed, adresse de mgmt), refus de cloison-init sur la console, puis **accueil du parcours** : l'appliance neuve n'est pas initialisée, cloison-console remplace getty (une invite `login:` d'emblée est un échec).
@@ -106,6 +126,32 @@ bin/essai-image --cli ./cloison-linux-e2e exports/…           # avec la CLI (b
    - **cloison-init** : `state.json` (instance de l'essai, `result: ok`), nom d'hôte, `write_files` et `runcmd`, journal (`auth.log`) sans autre refus que celui attendu ; origine `10.0.3.2` vue par cloison-authd (en-tête PROXY v2 du relais).
 8. **Route d'état : panne et réglages** (A38.2, cloisonos#57), une fois l'examen hors ligne fini. La même VM redémarre ; un script rc (`essai_etat`), déposé par le seed et sans effet tant que l'appliance n'est pas initialisée, agit alors, à heures fixes : amont coupé (résolveurs DoT et serveurs NTS muets) pendant 18 min, puis rétabli ; résolveur local arrêté, puis relancé ; démon de temps arrêté, puis relancé ; réglages changés dans `rc.conf.d` et API redémarrée. Constaté de l'extérieur, sans et avec session, et par la CLI : amont coupé, `200` `degraded` à chaque relevé pendant 16 min ; démon local arrêté, `200` `degraded`, puis `503` avec le corps de l'état et `Retry-After` après 2 min, et `200` une fois relancé ; `200` avec un état `unhealthy` (`status.unhealthy_code` à 200), `204` sans corps (`status.public` à false). « Non disponible » si le résolveur de l'instance n'est jamais sain (pas de DNS over TLS sortant depuis le poste).
 9. **Rapport** dans `essais/<image>-<horodatage>/` (non versionné ; `--rapports <rép.>` ou `ESSAI_RAPPORTS` pour un autre répertoire) : `rapport.txt` (réussi, échoué, non disponible), `journal.txt`, consoles série des deux VM, `chaine.pem` et `racine.pem`. Code de sortie 1 si un contrôle échoue. Les VM sont supprimées à la fin (`--garder-vm` pour les garder).
+
+**Contrôles des Enclaves (J2, préfixe `enclaves.`).** Jugés à l'API ouverte, hors ligne et sur des
+faits relevés par l'instance (comme `cloison-secretd`) :
+
+- **Attribution et désignation** : `GET /enclaves` (`system`, `mgmt`, `edge`), `/enclaves/{nom|uuid}`,
+  `/interfaces`, `/interfaces/{nom|uuid}` conformes à l'état réel ; mêmes vues par la CLI (`cloison
+  enclave list|show`, `cloison interface list|show`).
+- **Isolation de `system`** : une seule interface `lo0`, aucune route d'amont, aucune écoute hors
+  boucle locale (plus de `sshd`) ; `/dev/pf` sur l'hôte seulement.
+- **UUID** : forme longue v7 pour `system`, `mgmt`, `edge` et les interfaces ; stables après un
+  redémarrage. Deux instances de la même image tirent des UUID différents (généralisation).
+- **Rien dans l'image** : aucun UUID, bail DHCP, ancre DNSSEC ni état des Enclaves dans l'export ;
+  racines des jails présentes et à jour (`cloison-enclave-roots check`).
+- **Attaques des jails** (sonde requise, `--sonde`) : en tant que root dans `edge` puis `mgmt`, et
+  sous l'uid de chaque service, toute sortie interdite est **bloquée** (vers `mgmt` directement ou
+  par le lien, vers le WAN sur un autre port ou protocole, usurpation d'adresse source par socket
+  brut) ; chaque contrôle a un **témoin positif** (un flux permis aboutit) pour qu'une sonde en
+  panne ne passe pas pour un blocage. Confinement des jails mesuré (`securelevel` 1, montage et
+  sockets bruts interdits, pas de jail fille) ; le réglage de l'heure est permis à `mgmt` (root),
+  interdit à `edge` — le risque accepté de l'ADR-0030. Aucun outil d'attaque ne reste dans l'image.
+
+**Une seule interface (`--une-interface`).** Sous-ensemble joué : démarrage, Enclaves (`vtnet0`
+rattachée à `mgmt`, `edge` sans interface), API et interface web par le relais, parcours de la
+console, examen hors ligne, lecture `/enclaves` et `/interfaces`, et attaques des jails. **Écarté** :
+l'étape 8 (panne d'amont et réglages de l'état), faute d'Enclave `edge` à couper sans fermer aussi
+l'administration — donc aussi la stabilité des UUID après redémarrage, qui s'appuie sur ce redémarrage.
 
 - **Secrets du compte initial et du compte d'administration** (phrases de passe, graines TOTP, codes de secours ; jetons de session) : relevés **en mémoire seulement**, jamais écrits sur disque, dans le journal ni dans le rapport (saisies notées « (secret) »). La console série conservée dans le rapport en est expurgée : toute ligne qui en contient un, et le QR code (il encode la graine), sont remplacés par une note ; le fichier intermédiaire (umask 077) et la console de QEMU (`vms/essai/serial.log`) sont effacés par `shred`. Avec `--garder-vm`, cette dernière reste en place, secrets compris (avertissement en fin d'essai). La graine passe en argument d'`openssl` le temps du calcul d'un code (instance jetable). Les réponses de l'API (corps, en-têtes, cookie de l'interface web) passent par des temporaires de l'essai, en umask 077, effacés par `shred` ; les jetons ne sont envoyés que par un tube (`curl -H @-`).
 - **Pourquoi l'examen hors ligne** plutôt qu'un rapport écrit par l'instance (`runcmd`) : l'instance ne se juge pas elle-même (seule exception, les faits bruts sur `cloison-secretd`, qu'aucun accès extérieur ne montre), rien n'est ajouté à l'image essayée, le contrôle vaut aussi pour Locked (sans `runcmd`), et il couvre ce qui ne se voit pas d'un shell restreint (fichiers à un uid sans compte, GUID du pool, export d'origine).

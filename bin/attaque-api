@@ -57,6 +57,8 @@
 #                       cas qui en ont besoin sont « non disponibles »
 #   --garder-vm         garde les VM « att » et « att-outil » (la console série d'« att » garde alors
 #                       les secrets du parcours)
+#   --une-interface     instance neuve à une seule interface (vtnet0, rattachée à mgmt) : l'API est
+#                       servie de la même façon, le jeu d'attaques est identique
 # Banc : LAB_BANC (défaut : celui du script), par exemple le clone principal depuis un worktree.
 # Instance neuve : VM ATTAQUE_VM (défaut att), outillage <ATTAQUE_VM>-outil.
 # Ports du banc à partir de LAB_PORT_MIN (défaut 2342 ici).
@@ -139,7 +141,7 @@ PA_RETOUR='revenir au menu\. '
 usage() { sed -n '/^# Usage/,/^# Ports du banc/p' "$0"; exit 2; }
 die() { echo "attaque-api : ÉCHEC : $*" >&2; exit 1; }
 
-INSTANCE="" SRC="" RAPPORTS=${ATTAQUE_RAPPORTS:-} FAMILLES="" OUTILBIN="" GARDER=0
+INSTANCE="" SRC="" RAPPORTS=${ATTAQUE_RAPPORTS:-} FAMILLES="" OUTILBIN="" GARDER=0 UNE_IF=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --instance) [ $# -ge 2 ] || usage; INSTANCE=$2; shift 2 ;;
@@ -149,6 +151,7 @@ while [ $# -gt 0 ]; do
       FAMILLES="$FAMILLES $2"; shift 2 ;;
     --outil) [ $# -ge 2 ] || usage; OUTILBIN=$(readlink -f "$2"); shift 2 ;;
     --garder-vm) GARDER=1; shift ;;
+    --une-interface) UNE_IF=1; shift ;;
     -*) usage ;;
     *) [ -z "$SRC" ] || usage; SRC=$1; shift ;;
   esac
@@ -328,6 +331,8 @@ if [ -z "$INSTANCE" ]; then
   rm -f "$D/disk.qcow2"
   cp "$QCOW" "$D/disk.qcow2"
   chmod 600 "$D/disk.qcow2"
+  # Une seule interface : l'image rattache vtnet0 à mgmt, Enclave edge sans interface.
+  [ "$UNE_IF" = 1 ] && : > "$D/single"
   printf 'instance-id: %s\nlocal-hostname: %s\n' "$IID" "$HOTE" > "$D/seed/meta-data"
   printf '#cloud-config\nhostname: %s\n' "$HOTE" > "$D/seed/user-data"
   lab seed "$VM" >/dev/null

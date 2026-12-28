@@ -21,6 +21,8 @@
 # Réseau (QEMU user, sans privilège) :
 #   rang 0 vtnet0 = edge (WAN)  10.0.2.0/24, sortie Internet
 #   rang 1 vtnet1 = mgmt        10.0.3.0/24, SSH redirigé sur 127.0.0.1:<port>
+#   vms/<vm>/single : une seule interface (vtnet0), réseau 10.0.3.0/24, SSH et HTTPS redirigés ;
+#                     l'image la rattache à mgmt (Enclave edge sans interface).
 set -euo pipefail
 
 # Banc : celui du script, ou LAB_BANC (script lancé depuis un worktree, banc du clone principal).
@@ -120,6 +122,16 @@ cmd_start() {
     [[ "$u" =~ ^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$ ]] || die "vms/$1/uuid : UUID invalide"
     u="-uuid $u"
   fi
+  # Une seule interface (vms/<nom>/single) : un seul lien réseau, donc vtnet0 dans l'invité
+  # (cloison-init le rattache à mgmt, Enclave edge sans interface) ; il porte les redirections
+  # SSH et HTTPS. Sinon, les deux liens habituels (edge WAN, mgmt administration).
+  local net
+  if [ -f "$d/single" ]; then
+    net="-netdev user,id=mgmt,net=10.0.3.0/24,hostfwd=tcp:127.0.0.1:$p-:22,hostfwd=tcp:127.0.0.1:$h-:443$e -device virtio-net-pci,netdev=mgmt"
+  else
+    net="-netdev user,id=edge,net=10.0.2.0/24$e -device virtio-net-pci,netdev=edge \
+    -netdev user,id=mgmt,net=10.0.3.0/24,hostfwd=tcp:127.0.0.1:$p-:22,hostfwd=tcp:127.0.0.1:$h-:443 -device virtio-net-pci,netdev=mgmt"
+  fi
   local run=(bash -c); [ -w /dev/kvm ] || run=(sudo -g kvm -u "$USER" bash -c)
   "${run[@]}" "qemu-system-x86_64 \
     -name '$1' -machine q35,accel=kvm -cpu host -smp ${LAB_CPUS:-2} -m ${LAB_MEM:-4096} $u \
@@ -128,8 +140,7 @@ cmd_start() {
     -drive if=virtio,format=qcow2,file='$d/disk.qcow2',discard=unmap \
     -drive if=virtio,format=raw,media=cdrom,readonly=on,file='$d/seed.iso'$x \
     $s \
-    -netdev user,id=edge,net=10.0.2.0/24$e -device virtio-net-pci,netdev=edge \
-    -netdev user,id=mgmt,net=10.0.3.0/24,hostfwd=tcp:127.0.0.1:$p-:22,hostfwd=tcp:127.0.0.1:$h-:443 -device virtio-net-pci,netdev=mgmt \
+    $net \
     -object rng-random,id=rng0,filename=/dev/urandom -device virtio-rng-pci,rng=rng0 \
     -display none $v \
     -chardev socket,id=ser0,path='$d/serial.sock',server=on,wait=off,logfile='$d/serial.log',logappend=on \
