@@ -33,8 +33,9 @@
 #      compte initial hors de wheel et de cloison-admin, compte d'administration dans
 #      cloison-admin seulement, sans shell ;
 #   8. route d'état (A38.2, cloisonos#57) : la même VM redémarre ; un script rc déposé par le seed
-#      arrête le résolveur puis change les réglages de l'API (rc.conf.d) à heures fixes. Vu de
-#      l'extérieur : 503 avec le corps de l'état, 200 forcé (status.unhealthy_code), 204 sans
+#      coupe l'amont 18 min, puis arrête et relance le résolveur et le démon de temps, enfin
+#      change les réglages de l'API (rc.conf.d), à heures fixes. Vu de l'extérieur : 200 degraded
+#      amont coupé, 503 avec le corps de l'état pour un démon local arrêté, 200 forcé (status.unhealthy_code), 204 sans
 #      corps (status.public), avec et sans session.
 # Rapport dans essais/<image>-<horodatage>/ (non versionné) : rapport.txt, journal de l'essai,
 # consoles série (secrets du compte initial retirés), chaîne présentée. Code de sortie 1 si un
@@ -338,12 +339,30 @@ write_files:
     permissions: "0700"
     content: |
       reglage() { echo "\$1" >> /etc/rc.conf.d/cloison_apid; service cloison_apid restart; }
-      sleep 90
+      # Résolveurs DoT et serveurs NTS de l'image : routes d'hôte vers un lien où personne ne
+      # répond (ARP), donc un amont muet et non un refus.
+      amont() {
+        sed -n 's/^ *forward-addr: \([0-9a-f.:]*\)@.*/\1/p' /var/unbound/unbound.conf
+        awk '/ntp/ && \$1 ~ /^[0-9a-f.:]+\$/ && \$1 !~ /^(127|::1)/ { print \$1 }' /etc/hosts
+      }
+      famille() { case "\$1" in *:*) echo -6 ;; *) echo -4 ;; esac; }
+      for a in \$(amont); do route -q add \$(famille \$a) -host \$a -interface vtnet0; done
+      service local_unbound restart
+      service ntp_daemon stop; sleep 2; service ntp_daemon start
+      sleep 1080
+      for a in \$(amont); do route -q delete \$(famille \$a) -host \$a; done
+      service local_unbound restart
+      service ntp_daemon stop; sleep 2; service ntp_daemon start
+      sleep 420
       service local_unbound stop
       sleep 260
       service local_unbound start
-      reglage cloison_apid_status_unhealthy_code=200
       sleep 60
+      service ntp_daemon stop
+      sleep 260
+      service ntp_daemon start
+      sleep 60
+      reglage cloison_apid_status_unhealthy_code=200
       service local_unbound stop
       sleep 260
       reglage cloison_apid_status_public=false
@@ -1188,10 +1207,12 @@ esac
 # 10. Route d'état : panne et réglages (A38.2, cloisonos#57) ------------------------------------
 # L'instance n'a ni SSH ni shell, et cloison-init n'applique qu'un seed par instance : le seed de
 # l'essai (Flex) a déposé un script rc, essai_etat, sans effet au premier démarrage (appliance non
-# initialisée). Au second, il arrête le résolveur local, puis change les réglages dans rc.conf.d
-# et redémarre l'API, à heures fixes ; chaque état tient assez longtemps pour une
-# connexion (code TOTP d'une période neuve) et les requêtes. Délais de cloison-apid (paquet
-# status) : un résolveur déjà vu sain est unhealthy après 2 min de défaut.
+# initialisée). Au second, à heures fixes : amont coupé 18 min (résolveurs DoT et serveurs NTS
+# muets), rétabli, résolveur local arrêté puis relancé, démon de temps arrêté puis relancé,
+# réglages changés dans rc.conf.d et API redémarrée. Chaque état tient assez longtemps pour une
+# connexion (code TOTP d'une période neuve) et les requêtes. Critère de cloison-apid (paquet
+# status) : unhealthy, donc 503, pour un défaut du nœud lui-même depuis 2 min ; une panne
+# extérieure donne au pire degraded, donc 200, quelle que soit sa durée.
 # attendre_etat <ERE du code et du corps> <délai> : interroge status sans session, toutes les 3 s.
 attendre_etat() {
   local fin=$(( $(date +%s) + $2 )) c
@@ -1218,14 +1239,37 @@ if [ "$API_VUE" = 1 ] && [ -n "$ADMIN" ]; then
   CONSOLE_POS=$(stat -c %s "$D/serial.log")
   lab start "$VM"
   console_attendre "$PC_INVITE_LOGIN" 600 || ko etat.demarrage "invite de connexion absente après 10 min"
-  if ! attendre_etat '^200 .*"dns":"healthy"' 85; then
+  # Amont coupé dès le démarrage : tout est degraded, et toute réponse reste 200 pendant 16 min
+  # (au-delà des anciens délais de 2 et 15 min).
+  if attendre_etat '^200 .*"status":"degraded".*"dns":"degraded","ntp":"degraded"' 120; then
+    ok etat.demarrage "redémarrage, amont coupé : $(etat_vu)"
+    n=0 mal="" fin_amont=$(( $(date +%s) + 960 ))
+    while [ "$(date +%s)" -lt "$fin_amont" ]; do
+      c=$(requete "$MGMT" GET "$API_PREFIX/status"); n=$((n + 1))
+      contient "$c $(cat "$TMP/corps")" '^200 .*"dns":"degraded","ntp":"degraded"' || mal="$mal $c:$(etat_vu)"
+      sleep 5
+    done
+    if [ -z "$mal" ]; then ok etat.amont "amont coupé pendant 16 min : $n réponses, toutes 200, $(etat_vu)"
+    else ko etat.amont "$n réponses, dont :$(printf '%s' "$mal" | head -c 300)"; fi
+    detail_session
+    if [ "$DETAIL_C" = 200 ] && grep -q '"time_sync":"unsynchronized","dns":{"state":"failing"' "$TMP/corps"; then
+      ok etat.amont.detail "avec une session : 200, résolution en échec (résolveur local vivant), horloge non synchronisée"
+    else ko etat.amont.detail "$DETAIL_C : $(etat_vu)"; fi
+  else ko etat.demarrage "pas d'état degraded en 200, amont coupé : $(etat_vu)"; fi
+  # Amont rétabli.
+  if ! attendre_etat '^200 .*"dns":"healthy"' 420; then
     nd etat.panne "résolveur jamais sain sur ce poste (DNS over TLS sortant ?) : panne non jouable ; $(etat_vu)"
   else
-    ok etat.demarrage "redémarrage : $(etat_vu)"
-    # Panne récente : degraded, toujours 200. Puis unhealthy : 503 avec le corps de l'état.
-    if attendre_etat '^200 .*"dns":"degraded"' 120; then ok etat.degrade "résolveur arrêté : 200, $(etat_vu)"
-    else ko etat.degrade "aucun état dégradé en 200 après l'arrêt du résolveur : $(etat_vu)"; fi
+    ok etat.amont.retour "amont rétabli : 200, $(etat_vu)"
+    if attendre_etat '^200 {"status":"healthy"' 330; then ok etat.sain "tout répond : $(etat_vu)"
+    else nd etat.sain "heure non synchronisée sur ce poste (NTS sortant ?) : $(etat_vu)"; fi
+    # Résolveur local arrêté. Panne récente : degraded, toujours 200. Puis 503 avec le corps de l'état.
+    if attendre_etat '^200 .*"dns":"degraded"' 480; then ok etat.degrade "résolveur arrêté : 200, $(etat_vu)"; t=$(date +%s)
+    else ko etat.degrade "aucun état dégradé en 200 après l'arrêt du résolveur : $(etat_vu)"; t=$(date +%s); fi
     if attendre_etat '^503 .*"dns":"unhealthy"' 180; then
+      t=$(( $(date +%s) - t ))
+      if [ "$t" -ge 105 ] && [ "$t" -le 150 ]; then ok etat.503.delai "503 après $t s de degraded (2 min, relevés toutes les 10 s)"
+      else ko etat.503.delai "503 après $t s de degraded, 2 min attendues"; fi
       si etat.503 "503 avec corps, $(entete content-type), Retry-After $(entete retry-after) : $(etat_vu)" "$(etat_vu)" etat_minimal 503
       detail_session
       si etat.503.detail "avec une session : $DETAIL_C, $(etat_vu)" "$DETAIL_C : $(etat_vu)" etat_detail "$DETAIL_C"
@@ -1235,9 +1279,17 @@ if [ "$API_VUE" = 1 ] && [ -n "$ADMIN" ]; then
         if [ "$rc" = 0 ] && contient "$o" 'en d.+faut'; then ok etat.503.cli "cloison -public status : $(printf '%s' "$o" | tr '\n' ' ')"
         else ko etat.503.cli "code $rc : $(printf '%s' "$o" | tail -1)"; fi
       fi
-    else ko etat.503 "aucun 503 après la panne du résolveur : $(etat_vu)"; fi
+      if attendre_etat '^200 .*"dns":"healthy"' 240; then ok etat.503.retour "résolveur relancé : 200, $(etat_vu)"
+      else ko etat.503.retour "pas de retour à 200 : $(etat_vu)"; fi
+    else ko etat.503 "aucun 503 après l'arrêt du résolveur : $(etat_vu)"; fi
+    # Démon de temps arrêté : même règle, même si le noyau se dit encore synchronisé.
+    if attendre_etat '^503 .*"dns":"[a-z]*","ntp":"unhealthy"' 330; then
+      si etat.ntp.503 "démon de temps arrêté : 503, $(etat_vu)" "$(etat_vu)" etat_minimal 503
+      if attendre_etat '^200 .*"ntp":"(healthy|degraded)"' 240; then ok etat.ntp.retour "démon de temps relancé : 200, $(etat_vu)"
+      else ko etat.ntp.retour "pas de retour à 200 : $(etat_vu)"; fi
+    else ko etat.ntp.503 "aucun 503 après l'arrêt du démon de temps : $(etat_vu)"; fi
     # status.unhealthy_code=200 : même état, code 200, sans Retry-After.
-    if attendre_etat '^200 .*"status":"unhealthy"' 480; then
+    if attendre_etat '^200 .*"status":"unhealthy"' 330; then
       if [ -z "$(entete retry-after)" ]; then ok etat.200 "status.unhealthy_code=200 : 200, $(etat_vu)"
       else ko etat.200 "200 avec Retry-After $(entete retry-after)"; fi
       detail_session

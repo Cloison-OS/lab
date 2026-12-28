@@ -978,6 +978,11 @@ if joue etat; then
   minimal accept "Accept: text/html" -H 'Accept: text/html'
   REQ='?detail=true&verbose=1&name=att-forge'
   minimal parametres "paramètres de requête inventés"
+  # Corps sur une lecture (ADR-0041) : jamais lu ni analysé, il ne change rien à la réponse.
+  REQ=""
+  minimal corps.cles "GET avec un corps à clé en double" -H 'Content-Type: application/json' --data-binary '{"a":1,"a":2}'
+  minimal corps.prototype "GET avec un corps __proto__" -H 'Content-Type: application/json' --data-binary '{"__proto__":{"status":"unhealthy"}}'
+  minimal corps.casse "GET avec un corps tronqué, sans type JSON" -H 'Content-Type: text/plain' --data-binary '{"status":'
   c=$(requete HEAD "$API_PREFIX/status")
   si etat.head "HEAD : $c" "$c" contient "$c" '^(200|503)$'
   # Session invalide : 401, jamais l'état minimal.
@@ -1612,6 +1617,9 @@ else r hors.audit.compte échoué "aucun session.limited pour $CIBLE"; fi
 n=$(echo "$A" | grep -ac 'event=status.changed')
 if [ "$n" -ge 1 ] && [ "$n" -le 40 ]; then r hors.etat réussi "$n changement(s) d'état journalisé(s), aucune ligne par requête : $(echo "$A" | grep -a 'event=status.changed' | tail -1 | sed 's/^.*event=/event=/')"
 else r hors.etat échoué "$n lignes status.changed"; fi
+# Aucune attaque ne rend l'appliance unhealthy : ses démons locaux n'ont jamais manqué 2 min.
+n=$(echo "$A" | grep -a 'event=status.changed' | grep -c 'to=unhealthy')
+[ "$n" = 0 ] && r hors.etat.503 réussi "jamais unhealthy pendant les attaques" || r hors.etat.503 échoué "$n passage(s) à unhealthy pendant les attaques"
 # Plafond du relais par origine (cloison-relayd) : refus comptés par motif, journalisés par lots.
 rj=$(echo "$A" | grep -a 'event=relay.rejected' | grep -o 'per_origin=[0-9]*' | cut -d= -f2 | awk '{ n += $1 } END { print n + 0 }')
 if [ "$ROB" = 1 ]; then
