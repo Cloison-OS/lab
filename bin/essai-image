@@ -317,6 +317,57 @@ chmod 600 "$D/disk.qcow2"
 # (ssh_pwauth, motif no_ssh) pour vérifier que le refus est journalisé.
 REFUS_ATTENDUS='key=ssh_pwauth reason=no_ssh'
 printf 'instance-id: %s\nlocal-hostname: %s\n' "$IID" "$HOTE" > "$D/seed/meta-data"
+# cloison-secretd (cloisonos#9) : relevés faits par l'instance elle-même pendant le parcours de la
+# console, quand personne n'interroge l'API ; faits bruts, jugés hors ligne (étape 9). Panne,
+# relances et droits ne se voient pas de l'extérieur sans SSH.
+cat > "$TMP/essai-secretd.sh" <<'EOF'
+F=/var/db/essai-secretd.faits S=/var/run/cloison/secretd.sock V=CLOISON-SECRETD/1
+fait() { printf '%s=%s\n' "$1" "$(printf '%s' "$2" | tr '\n' ' ' | cut -c 1-300)" >> $F; }
+# demande <uid> <gid> <opération> : première ligne de la réponse, sous cette identité.
+demande() { printf '%s %s 0\n' $V "$3" | chroot -u "$1" -g "$2" -G "$2" / /usr/bin/nc -N -w 8 -U $S 2>&1 | head -n 1 | LC_ALL=C tr -cd '[:print:]'; }
+ip=$(ifconfig vtnet1 | awk '$1 == "inet" { print $2; exit }')
+# feuille : numéro de série du certificat servi à travers le relais, vide si l'API ne sert pas.
+feuille() { timeout 8 openssl s_client -connect "$ip:443" </dev/null 2>/dev/null | openssl x509 -noout -serial 2>/dev/null; }
+attendre() { n=0; until [ -n "$($1)" ]; do n=$((n + 1)); [ $n -gt 60 ] && return 1; sleep 1; done; }
+prete() { demande 600 600 API-CHAIN | grep ' OK '; }
+n=0; until grep -q 'event=console.firstboot.started' /var/log/auth.log; do n=$((n + 1)); [ $n -gt 900 ] && exit 1; sleep 1; done
+pid=$(pgrep -x cloison-secretd)
+fait socket "$(stat -f '%Su:%Sg %Lp' $S)"
+fait identites "$(ps -o ruid= -o uid= -o svuid= -o rgid= -o state= -p "$pid" | xargs)"
+fait groupes "$(id -Gn cloisonsecret)"
+fait reseau "$(procstat -h files "$pid" | grep -cE 'TCP|UDP')"
+fait limites "$(procstat -h rlimit "$pid" | awk '/memorylocked|coredump/ { print $3, $4, $6 }' | xargs)"
+fait mlock "$(sysctl -n security.bsd.unprivileged_mlock)"
+fait nobody "$(demande 65534 65534 API-CHAIN)"
+fait root "$(demande 0 0 API-CHAIN)"
+fait relais "$(demande 602 600 API-CHAIN)"
+fait api "$(demande 600 600 API-CHAIN)"
+for op in KEK DEK CA-KEY SIGN; do fait "op.$op" "$(demande 600 600 $op)"; done
+fait lecture "$(chroot -u 600 -g 600 -G 602 / /bin/ls /var/db/cloison-secretd /var/db/cloison-secretd-key 2>&1 | grep -vc 'Permission denied')"
+fait dataset "$(zfs list -H -o mounted,exec,setuid,mountpoint | awk '$4 == "/var/db/cloison-secretd-key" { print $1, $2, $3 }')"
+racine=$(sha256 -q /var/db/cloison-secretd/root.crt)
+# Panne : l'API sert toujours ; relancée pendant la panne, elle attend ; elle reprend seule.
+f1=$(feuille); fait feuille.avant "$f1"
+service cloison_secretd stop; sleep 1
+[ "$(feuille)" = "$f1" ] && fait panne.servie oui || fait panne.servie non
+service cloison_apid restart; sleep 4
+[ -z "$(feuille)" ] && fait panne.relance attend || fait panne.relance sert
+service cloison_secretd start
+attendre feuille; f2=$(feuille)
+if [ -n "$f2" ] && [ "$f2" != "$f1" ]; then fait reprise "nouveau certificat"; else fait reprise "« $f1 » puis « $f2 »"; fi
+# Tué net : daemon(8) le relance, l'API ne s'arrête pas.
+pid=$(pgrep -x cloison-secretd); kill -9 "$pid"
+[ "$(feuille)" = "$f2" ] && fait tue.servie oui || fait tue.servie non
+attendre prete; p2=$(pgrep -x cloison-secretd)
+if [ -n "$p2" ] && [ "$p2" != "$pid" ]; then fait tue.relance oui; else fait tue.relance non; fi
+[ "$(sha256 -q /var/db/cloison-secretd/root.crt)" = "$racine" ] && fait racine stable || fait racine changée
+# Journal joint depuis le mode capacité, syslogd redémarré.
+service syslogd restart; sleep 2
+a=$(grep -c 'event=secretd.operation' /var/log/auth.log); demande 600 600 API-CHAIN; sleep 2
+b=$(grep -c 'event=secretd.operation' /var/log/auth.log)
+fait journal "$((b - a))"
+fait fin oui
+EOF
 cat > "$D/seed/user-data" <<EOF
 #cloud-config
 hostname: $HOTE
@@ -366,7 +417,12 @@ write_files:
       service local_unbound stop
       sleep 260
       reglage cloison_apid_status_public=false
+  - path: /var/db/essai-secretd.sh
+    permissions: "0700"
+    content: |
+$(sed 's/^/      /' "$TMP/essai-secretd.sh")
 runcmd:
+  - [/usr/sbin/daemon, -f, /bin/sh, /var/db/essai-secretd.sh]
   - [/bin/sh, -c, "echo $IID > /var/db/essai-image.runcmd"]
 EOF
 lab seed "$VM" >/dev/null
@@ -1146,6 +1202,48 @@ echo "$ev" | grep -q 'event=init.completed stage=final' || inat="$inat init.comp
 [ -z "$(ls -A "$F/var/db/cloison-api" 2>/dev/null)" ] && v racine.export vide || v racine.export "$(ls -A "$F/var/db/cloison-api" | tr '\n' ' ')"
 [ -f "$R/var/db/cloison-api/root.crt" ] && v racine.disque "$(openssl x509 -in "$R/var/db/cloison-api/root.crt" -noout -fingerprint -sha256 | sed 's/^.*=//')"
 v racine.journal "$(grep -a 'empreinte SHA-256 de la racine' "$R/var/log/messages" | grep -Eo '([0-9A-F]{2}:){31}[0-9A-F]{2}' | sort -u | tr '\n' ' ' | sed 's/ $//')"
+
+# cloison-secretd (cloisonos#9) : fichiers, export, puis faits relevés par l'instance.
+SD=var/db/cloison-secretd SK=var/db/cloison-secretd-key
+x=""
+for d in $SD $SK; do
+  [ -d "$F/$d" ] || x="$x /$d:absent"
+  [ -n "$(ls -A "$F/$d" 2>/dev/null)" ] && x="$x /$d:$(ls -A "$F/$d" | tr '\n' ',')"
+done
+zfs list -H -o name -r essairef | grep -qx essairef/cloison-secretd-key || x="$x dataset-absent"
+[ -z "$x" ] && r secretd.export réussi "répertoires et dataset de la clé présents et vides dans l'export" || r secretd.export échoué "$x"
+if [ -d "$R/$SD" ]; then
+  u=$(awk -F: '$1 == "cloisonsecret" { print $3 }' "$R/etc/passwd") x=""
+  for f in $(find "$R/$SD" "$R/$SK"); do
+    set -- $(stat -f '%u %g %Lp' "$f"); n=${f#"$R"}
+    [ "$1" = "$u" ] && [ "$2" = "$u" ] || x="$x $n:$1:$2"
+    if [ -d "$f" ]; then [ "$3" = 700 ] || x="$x $n:$3"
+    elif [ "$n" = "/$SD/root.crt" ]; then [ "$3" = 644 ] || x="$x $n:$3"
+    else [ "$3" = 600 ] || x="$x $n:$3"; fi
+  done
+  [ "$(stat -f %z "$R/$SK/kek" 2>/dev/null)" = 32 ] || x="$x kek"
+  [ "$(df "$R/$SK/kek" 2>/dev/null | awk 'NR == 2 { print $1 }')" = essaicopie/cloison-secretd-key ] || x="$x kek-hors-du-dataset"
+  l=$(ls -A "$R/var/db/cloison-api" | tr '\n' ' '); [ "$l" = "root.crt " ] || x="$x cloison-api:$l"
+  cmp -s "$R/var/db/cloison-api/root.crt" "$R/$SD/root.crt" || x="$x racines-différentes"
+  [ -z "$x" ] && r secretd.fichiers réussi "tout à l'uid $u, 0700 et 0600, clé locale sur son dataset ; l'API n'a que root.crt" || r secretd.fichiers échoué "$x"
+  # Aucune clé privée en clair : PEM, ou identifiant d'une courbe P-384 ou P-521 en DER ; les
+  # objets du cache portent la marque du format scellé.
+  oid=$(printf '\006\005+\201\004')
+  x=$(cd "$R" && LC_ALL=C grep -rlaF -e 'PRIVATE KEY' -e "$oid" var/db/cloison* var/run var/log etc root tmp var/tmp var/crash 2>/dev/null | tr '\n' ' ')
+  for f in "$R/$SD"/seal/objects/*; do [ "$(head -c 4 "$f")" = CSO1 ] || x="$x ${f#"$R"}:format"; done
+  printf '\006\005+\201\004\000\042' > /tmp/essai-temoin
+  t=$(LC_ALL=C grep -laF -e "$oid" /tmp/essai-temoin)
+  if [ -z "$x" ] && [ -n "$t" ]; then r secretd.clair réussi "aucune clé privée en clair sur le disque ; objets au format scellé"
+  else r secretd.clair échoué "${x:-méthode muette sur le témoin}"; fi
+  k=$(tr -d ' \n' < "$R/$SD/seal/keystore.json" 2>/dev/null)
+  o=$(echo "$k" | sed -n 's/.*"os_version":"\([^"]*\)".*/\1/p')
+  vi=$(sed -n 's/^VERSION_ID="\(.*\)"/\1/p' "$R/var/run/os-release" 2>/dev/null)
+  if echo "$k" | grep -q '"generation":1,' && ! echo "$k" | grep -q '"generation":2,' && [ -n "$o" ] && { [ -z "$vi" ] || [ "$o" = "$vi" ]; }; then
+    r secretd.kek réussi "une seule génération de KEK après les relances, tirée par la version $o"
+  else r secretd.kek échoué "version « $o » (os-release « $vi »), $(echo "$k" | grep -o '"generation":[0-9]*' | tr '\n' ' ')"; fi
+  sed 's/^/V|secretd./; s/=/|/' "$R/var/db/essai-secretd.faits" 2>/dev/null
+  v secretd.alertes "$(grep -a 'cloison-secretd\[' "$R/var/log/auth.log" | grep 'level=alert' | grep -v 'event=secretd.refused ' | sed 's/^.*event=/event=/' | head -3 | tr '\n' ';')"
+fi
 v relais.origine "$(grep -a 'cloison-authd' "$R/var/log/auth.log" "$R/var/log/messages" 2>/dev/null | grep -Eo 'depuis [0-9.]+' | sort -u | tr '\n' ' ')"
 EOF
 } > "$TMP/hors-ligne.sh"
@@ -1186,19 +1284,46 @@ espaces() {
 }
 espaces console.connexion.espaces "$CONS_ESPACES" "$(val passphrase.login)" "connexion console de $COMPTE avec les espaces"
 espaces admin.api.espaces "$API_ESPACES" "$(val passphrase.api)" "POST session de ${ADMIN:-?} avec les espaces"
-# Racine : celle que curl a épinglée doit être celle du disque et du journal de cloison-apid,
+# Racine : celle que curl a épinglée doit être celle du disque et du journal de cloison-secretd,
 # absente de l'export, différente de celle effacée à la construction.
 RD=$(val racine.disque) RJ=$(val racine.journal)
 EFF=$(grep -a 'racine effacée : sha256 Fingerprint=' "$EXP"/*-build.log 2>/dev/null | sed 's/^.*Fingerprint=\([0-9A-F:]*\).*$/\1/' | tail -1 || true)
 eq racine.export "$(val racine.export)" vide
 if [ -n "$RFP" ] && [ "$RFP" = "$RD" ] && [ "$RFP" = "$RJ" ]; then
-  ok racine.epinglee "chaîne présentée = root.crt = journal de cloison-apid"
+  ok racine.epinglee "chaîne présentée = root.crt = journal de cloison-secretd"
 else
   ko racine.epinglee "présentée « $RFP », disque « $RD », journal « $RJ »"
 fi
 if [ -z "$EFF" ]; then nd racine.neuve "racine de la construction absente du journal de construction"
 elif [ "$EFF" != "$RFP" ]; then ok racine.neuve "différente de la racine effacée à la construction ($EFF)"
 else ko racine.neuve "racine de la construction réutilisée"; fi
+# cloison-secretd (cloisonos#9) : faits relevés par l'instance pendant le parcours, jugés ici.
+if ! grep -q '^R|secretd.fichiers|' "$TMP/hors-ligne.out"; then nd secretd "image sans cloison-secretd"
+elif [ "$(val secretd.fin)" != oui ]; then ko secretd.releves "relevés absents ou incomplets : $(grep -c '^V|secretd\.' "$TMP/hors-ligne.out") lignes"
+else
+  eq secretd.socket "$(val secretd.socket)" "root:cloisonapi 660"
+  si secretd.identite "uid et gid 603 (réel, effectif, sauvé), mode capacité, aucun autre groupe" \
+    "$(val secretd.identites) ; groupes $(val secretd.groupes)" \
+    contient "$(val secretd.identites) $(val secretd.groupes)" '^603 603 603 603 [A-Za-z<+]*C[A-Za-z<+]* cloisonsecret$'
+  eq secretd.reseau "$(val secretd.reseau)" 0
+  si secretd.limites "mlock réservé à root ; $(val secretd.limites)" "mlock $(val secretd.mlock) ; $(val secretd.limites)" \
+    contient "$(val secretd.mlock) $(val secretd.limites)" '^0 coredumpsize 0 0 memorylocked 65536 65536$'
+  si secretd.nobody "nobody : socket fermé" "$(val secretd.nobody)" contient "$(val secretd.nobody)" '[Pp]ermission denied'
+  R_DENIED="CLOISON-SECRETD/1 REFUSED denied" R_OP="CLOISON-SECRETD/1 REFUSED operation"
+  eq secretd.root "$(val secretd.root)" "$R_DENIED"
+  eq secretd.autre.uid "$(val secretd.relais)" "$R_DENIED"
+  si secretd.api "l'uid de l'API est servi" "$(val secretd.api)" contient "$(val secretd.api)" '^CLOISON-SECRETD/1 OK [0-9]+$'
+  eq secretd.operations "$(for op in KEK DEK CA-KEY SIGN; do val "secretd.op.$op"; done | sort -u)" "$R_OP"
+  eq secretd.lecture "$(val secretd.lecture)" 0
+  eq secretd.dataset "$(val secretd.dataset)" "yes off off"
+  eq secretd.panne.servie "$(val secretd.panne.servie)" oui
+  eq secretd.panne.relance "$(val secretd.panne.relance)" attend
+  eq secretd.reprise "$(val secretd.reprise)" "nouveau certificat"
+  eq secretd.tue "$(val secretd.tue.servie) $(val secretd.tue.relance)" "oui oui"
+  eq secretd.racine "$(val secretd.racine)" stable
+  si secretd.journal "audit écrit après un redémarrage de syslogd" "$(val secretd.journal) ligne(s)" [ "$(val secretd.journal)" = 1 ]
+  si secretd.alertes "aucune alerte hors des refus provoqués" "$(val secretd.alertes)" [ -z "$(val secretd.alertes)" ]
+fi
 o=$(val relais.origine)
 case "$o" in *"depuis 10.0.3.2"*) ok api.relais "cloison-authd voit l'origine 10.0.3.2 (en-tête PROXY v2 du relais)" ;;
   *) if [ "$API_VUE" = 1 ]; then ko api.relais "origine non journalisée ($o)"; else nd api.relais "pas de requête"; fi ;;
@@ -1243,6 +1368,12 @@ if [ "$API_VUE" = 1 ] && [ -n "$ADMIN" ]; then
   # (au-delà des anciens délais de 2 et 15 min).
   if attendre_etat '^200 .*"status":"degraded".*"dns":"degraded","ntp":"degraded"' 120; then
     ok etat.demarrage "redémarrage, amont coupé : $(etat_vu)"
+    # La racine épinglée au premier démarrage sert encore ; la feuille, à clé en mémoire, est neuve.
+    o=$(timeout 20 openssl s_client -connect "127.0.0.1:$HP" -servername "$HOTE" -CAfile "$OUT/racine.pem" </dev/null 2>/dev/null || true)
+    f1=$(openssl x509 -in "$TMP/cert1.pem" -noout -serial) f2=$(printf '%s' "$o" | openssl x509 -noout -serial 2>/dev/null || true)
+    if contient "$o" 'Verify return code: 0 ' && [ -n "$f2" ] && [ "$f1" != "$f2" ]; then
+      ok secretd.redemarrage "même racine après redémarrage, certificat de l'API neuf"
+    else ko secretd.redemarrage "$(printf '%s' "$o" | grep -m 1 'Verify return code') ; feuille $f1 puis $f2"; fi
     n=0 mal="" fin_amont=$(( $(date +%s) + 960 ))
     while [ "$(date +%s)" -lt "$fin_amont" ]; do
       c=$(requete "$MGMT" GET "$API_PREFIX/status"); n=$((n + 1))
