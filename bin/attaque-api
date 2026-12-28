@@ -14,6 +14,9 @@
 #               routes /v0/, désignation (noms invalides ou réservés, UUID malformés)
 #   tailles     corps à la limite et au-delà (4 Kio, 64 Kio, 2 Mio, plafond), Content-Length
 #               faux, absent, négatif, en double ; morceaux ; en-têtes démesurés
+#   entetes     norme des en-têtes (A43) : CloisonOS-* inconnus, réservés (HTTP, ALLOY), répétés
+#               ou à soulignés refusés (400 invalid_header), anciens noms X-* sans effet ; CORS,
+#               Vary et compression
 #   json        une règle d'ADR-0041 par cas (clés en double, UTF-8, octet nul, nombres,
 #               extensions, types, prototype, injections, Content-Type, données en trop)
 #   web         session par cookie et CSRF (A33) : jeton absent, vide, altéré, d'une autre
@@ -51,6 +54,7 @@
 #   --garder-vm         garde les VM « att » et « att-outil » (la console série d'« att » garde alors
 #                       les secrets du parcours)
 # Banc : LAB_BANC (défaut : celui du script), par exemple le clone principal depuis un worktree.
+# Instance neuve : VM ATTAQUE_VM (défaut att), outillage <ATTAQUE_VM>-outil.
 # Ports du banc à partir de LAB_PORT_MIN (défaut 2342 ici).
 set -euo pipefail
 # Dernier élément d'un tube dans le shell courant : « printf … | json_cas … » garde ses résultats.
@@ -59,8 +63,9 @@ shopt -s lastpipe
 # Banc visé : celui du script, ou LAB_BANC (script lancé depuis un worktree, banc du clone principal).
 LAB=$(readlink -m "${LAB_BANC:-$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)}")
 LABCMD=$LAB/bin/lab
-VM=att
-OUTIL=att-outil
+# Noms des VM : ATTAQUE_VM (défaut att ; préfixe propre à un jeu mené en parallèle d'un autre).
+VM=${ATTAQUE_VM:-att}
+OUTIL=$VM-outil
 export LAB_PORT_MIN=${LAB_PORT_MIN:-2342}
 
 # Préfixe des routes de l'API, en un seul endroit (A32.6, cloisonos#46).
@@ -69,6 +74,11 @@ API_PREFIX=/api/v0
 T_SESSION=4096
 T_OBJET=$((64 * 1024))
 T_PLAFOND=$((2 * 1024 * 1024))
+# En-têtes propres à CloisonOS (A43, cloisonos#74) : CloisonOS-<DOMAINE>-<Nom>, sans alias ; seuls
+# ces trois viennent d'un client.
+H_CREATE=CloisonOS-API-Force-Create
+H_DELETE=CloisonOS-API-Force-Delete
+H_CSRF=CloisonOS-API-CSRF-Token
 # Délai plancher des réponses de POST session (ADR-0018), en millisecondes ; écart toléré entre
 # deux échecs de motifs différents.
 PLANCHER_MS=1500
@@ -94,7 +104,7 @@ ROUTES=(
   "GET, HEAD|$API_PREFIX/enclaves/edge/automatic|oui"
   "GET, HEAD|$API_PREFIX/enclaves/edge/tunnels/att/automatic|oui"
 )
-FAMILLES_TOUTES="tls chemins tailles json web robustesse auth"
+FAMILLES_TOUTES="tls chemins tailles entetes json web robustesse auth"
 
 # Parcours de la console (cloisonos#17, cloisonos#23) : mêmes invites que bin/essai-image.
 PC_COMPTE=cloisonos
@@ -747,7 +757,7 @@ if joue tailles; then
   attendu tailles.session.4097 "$c" 413 payload_too_large
   if grep -q '"max_bytes":4096' "$TMP/corps"; then ok tailles.413.max_bytes "413 de la session : max_bytes 4096 (arbitrage #46)"
   else nd tailles.413.max_bytes "413 sans max_bytes : $(head -c 160 "$TMP/corps") (#46, révision)"; fi
-  c=$(corps_de_taille $((T_SESSION + 1)) | requete POST "$API_PREFIX/session" -H "$JSON" -H 'X-Force-Create: true' --data-binary @-)
+  c=$(corps_de_taille $((T_SESSION + 1)) | requete POST "$API_PREFIX/session" -H "$JSON" -H "$H_CREATE: true" --data-binary @-)
   attendu tailles.session.4097-groupe "$c" 413 payload_too_large
   c=$(corps_de_taille $((T_SESSION + 1)) | requete POST "$API_PREFIX/session" -H "$JSON" -H 'Transfer-Encoding: chunked' --data-binary @-)
   attendu tailles.session.morceaux-4097 "$c" 413 payload_too_large
@@ -767,7 +777,7 @@ if joue tailles; then
   if [ "$c" = 413 ]; then ok tailles.64k.morceaux "64 Kio + 1 par morceaux, sans en-tête groupé : 413"
   else nd tailles.64k.morceaux "$c, pas encore refusé (#46, révision)"; fi
   # Avec l'en-tête d'opération groupée : jusqu'à 2 Mio ; au-delà, 413 quoi qu'il arrive.
-  for h in X-Force-Create X-Force-Delete; do
+  for h in "$H_CREATE" "$H_DELETE"; do
     c=$(zeros "$T_PLAFOND" | requete PUT "$API_PREFIX/att-inconnue" -H "$JSON" -H "$h: true" --data-binary @-)
     if [ "$c" = 413 ]; then ko "tailles.groupe.$h.2m" "2 Mio exactement avec $h : 413"; else ok "tailles.groupe.$h.2m" "2 Mio exactement avec $h : $c, pas de 413"; fi
     c=$(zeros $((T_PLAFOND + 1)) | requete PUT "$API_PREFIX/att-inconnue" -H "$JSON" -H "$h: true" --data-binary @-)
@@ -846,6 +856,87 @@ if joue tailles; then
     nd tailles.brut "attaque-api-outil absent (--outil) : Content-Length faux, absent, négatif, en double"
   fi
   disponible tailles
+fi
+
+# ============================================================================================
+# Famille entetes : norme des en-têtes (A43), CORS, Vary, compression
+# ============================================================================================
+if joue entetes; then
+  step "Famille entetes : CloisonOS-* inattendus, anciens noms X-*, CORS, Vary, compression (A43)"
+  # entete_refuse <id> <chemin> <nom attendu dans errors[] (casse indifférente)> [options curl]
+  entete_refuse() {
+    local id=$1 chemin=$2 nom=$3; shift 3
+    local c
+    c=$(requete GET "$chemin" "$@")
+    if [ "$c" = 400 ] && probleme invalid_header && grep -qi "\"parameter\":\"$nom\"" "$TMP/corps" &&
+        ! grep -q att-valeur-a-taire "$TMP/corps"; then
+      ok "entetes.$id" "$chemin : 400 invalid_header, $nom rendu, valeur tue"
+    else ko "entetes.$id" "$c $(code_probleme) : $(head -c 160 "$TMP/corps" | tr -d '\n')"; fi
+  }
+  # Inconnus et réservés : sur l'API sans session (avant l'authentification), et sur le web.
+  for cas in "inconnu CloisonOS-Att" "api.inconnu CloisonOS-API-Att" "minuscules cloisonos-api-att" \
+      "majuscules CLOISONOS-API-ATT" "http CloisonOS-HTTP-Att" "alloy CloisonOS-ALLOY-Test" \
+      "alloy.cible CloisonOS-ALLOY-Target" "version CloisonOS-API-Version"; do
+    read -r id nom <<< "$cas"
+    entete_refuse "$id.status" "$API_PREFIX/status" "$nom" -H "$nom: att-valeur-a-taire"
+    entete_refuse "$id.web" / "$nom" -H "$nom: att-valeur-a-taire"
+  done
+  # Avec une session valable : refusé de même, avant la route (jeton passé par un tube).
+  printf 'Authorization: Bearer %s\nCloisonOS-ALLOY-Test: att-valeur-a-taire\n' "$TOK" |
+    entete_refuse alloy.session "$API_PREFIX/whoami" CloisonOS-ALLOY-Test -H @-
+  # Soulignés (confondus avec « - » par certains intermédiaires) : refusés aussi.
+  entete_refuse soulignes "$API_PREFIX/status" CloisonOS_API_Force_Create -H 'CloisonOS_API_Force_Create: true'
+  # En-tête admis, répété (deux valeurs) : refusé.
+  entete_refuse repete "$API_PREFIX/status" "$H_CREATE" -H "$H_CREATE: true" -H "${H_CREATE,,}: false"
+  # Plusieurs en-têtes fautifs : tous nommés ; la session n'atteint pas cloison-authd.
+  c=$(printf '%s' "$CORPS_NEUTRE" | requete POST "$API_PREFIX/session" -H "$JSON" -H 'CloisonOS-A: 1' \
+    -H 'CloisonOS-HTTP-B: 2' --data-binary @-)
+  if [ "$c" = 400 ] && probleme invalid_header && [ "$(grep -o '"parameter"' "$TMP/corps" | wc -l)" = 2 ]; then
+    ok entetes.plusieurs "POST session avec deux en-têtes fautifs : 400 invalid_header, deux noms"
+  else ko entetes.plusieurs "$c $(code_probleme)"; fi
+  # Admis : passent, nom en minuscules compris (opération groupée sans effet sur une lecture).
+  c=$(avec "$TOK" GET "$API_PREFIX/status" -H "${H_DELETE,,}: true")
+  attendu entetes.admis "$c" 200
+  # Anciens noms (sans alias) : en-têtes ordinaires, ni refusés ni honorés.
+  for h in X-Force-Create X-Force-Delete; do
+    c=$(zeros $((T_OBJET + 1)) | requete PUT "$API_PREFIX/att-inconnue" -H "$JSON" -H "$h: true" --data-binary @-)
+    if [ "$c" = 413 ] && probleme payload_too_large && grep -q "\"max_bytes\":$T_OBJET" "$TMP/corps"; then
+      ok "entetes.ancien.$h" "$h: true, 64 Kio + 1 : 413, max_bytes $T_OBJET (limite non ouverte)"
+    else ko "entetes.ancien.$h" "$c $(code_probleme) $(grep -o '"max_bytes":[0-9]*' "$TMP/corps" || true)"; fi
+  done
+  c=$(zeros $((T_OBJET + 1)) | requete PUT "$API_PREFIX/att-inconnue" -H "$JSON" -H "${H_CREATE,,}: TRUE" --data-binary @-)
+  attendu entetes.nouveau.casse "$c" 404 not_found
+  c=$(avec "$TOK" GET "$API_PREFIX/status" -H 'X-Force-Create: true' -H 'X-CSRF-Token: att')
+  attendu entetes.ancien.ordinaire "$c" 200
+  # CORS jamais ouvert : aucun Access-Control-* (pas seulement -Allow-*), préflight refusé, jamais
+  # Vary: Origin, aucune compression ; sur l'API comme sur le web.
+  for cas in "options.session OPTIONS $API_PREFIX/session" "options.whoami OPTIONS $API_PREFIX/whoami" \
+      "options.web OPTIONS /" "status GET $API_PREFIX/status" "web GET /" "web.js GET /js/api.js" \
+      "inconnue GET $API_PREFIX/att-inconnue"; do
+    read -r id m chemin <<< "$cas"
+    c=$(requete "$m" "$chemin" -H 'Origin: https://att-autre.example' -H 'Access-Control-Request-Method: DELETE' \
+      -H "Access-Control-Request-Headers: content-type, ${H_CSRF,,}" -H 'Accept-Encoding: gzip, deflate, br, zstd')
+    hd=$(tr -d '\r' < "$TMP/h" | tr '[:upper:]' '[:lower:]')
+    refus=1
+    if [ "$m" = OPTIONS ]; then case "$c" in 4??) ;; *) refus=0 ;; esac; fi
+    if [ "$refus" = 1 ] && ! printf '%s\n' "$hd" | grep -Eq '^(access-control-|content-encoding:|vary:.*origin)'; then
+      ok "entetes.cors.$id" "$m $chemin, autre origine : $c ; ni Access-Control-*, ni Vary: Origin, ni compression"
+    else ko "entetes.cors.$id" "$c : $(printf '%s' "$hd" | grep -E '^(access-control-|content-encoding|vary)' | tr '\n' ' ')"; fi
+  done
+  c=$(avec "$TOK" GET "$API_PREFIX/whoami" -H 'Origin: https://att-autre.example' -H 'Accept-Encoding: gzip, br')
+  hd=$(tr -d '\r' < "$TMP/h" | tr '[:upper:]' '[:lower:]')
+  if [ "$c" = 200 ] && ! printf '%s\n' "$hd" | grep -Eq '^(access-control-|content-encoding:|vary:.*origin)'; then
+    ok entetes.cors.session "whoami par jeton, autre origine : 200 ; ni Access-Control-*, ni Vary: Origin, ni compression"
+  else ko entetes.cors.session "$c"; fi
+  # Ouverture de session (le corps porte le jeton) demandée compressée : jamais compressée.
+  ouvrir_session bearer -H 'Accept-Encoding: gzip, deflate, br, zstd'; c=$SESS_C
+  j=$(jeton_de); : > "$TMP/corps"
+  if [ "$c" = 201 ] && [ -n "$j" ] && [ -z "$(entete content-encoding)" ]; then
+    ok entetes.compression.session "POST session, Accept-Encoding : 201, jeton rendu non compressé"
+  else ko entetes.compression.session "$c, Content-Encoding « $(entete content-encoding) »"; fi
+  [ -z "$j" ] || avec "$j" DELETE "$API_PREFIX/session" >/dev/null
+  j=""
+  disponible entetes
 fi
 
 # ============================================================================================
@@ -982,15 +1073,18 @@ if joue web; then
   else ko web.whoami "$c"; fi
   : > "$TMP/corps"
   c=$(requete DELETE "$API_PREFIX/session" -b "$JAR1"); attendu web.csrf.absent "$c" 403 csrf_failed
-  c=$(requete DELETE "$API_PREFIX/session" -b "$JAR1" -H 'X-CSRF-Token;'); attendu web.csrf.vide "$c" 403 csrf_failed
-  c=$(printf 'X-CSRF-Token: %s\n' "$CSRF2" | requete DELETE "$API_PREFIX/session" -b "$JAR1" -H @-)
+  c=$(requete DELETE "$API_PREFIX/session" -b "$JAR1" -H "$H_CSRF;"); attendu web.csrf.vide "$c" 403 csrf_failed
+  c=$(printf '%s: %s\n' "$H_CSRF" "$CSRF2" | requete DELETE "$API_PREFIX/session" -b "$JAR1" -H @-)
   attendu web.csrf.autre-session "$c" 403 csrf_failed
   alt=${CSRF1%?}; [ "${CSRF1: -1}" = A ] && alt="${alt}B" || alt="${alt}A"
-  c=$(printf 'X-CSRF-Token: %s\n' "$alt" | requete DELETE "$API_PREFIX/session" -b "$JAR1" -H @-)
+  c=$(printf '%s: %s\n' "$H_CSRF" "$alt" | requete DELETE "$API_PREFIX/session" -b "$JAR1" -H @-)
   attendu web.csrf.altere "$c" 403 csrf_failed
-  c=$(printf 'X-CSRF-Token: %s\n' "${CSRF1,,}" | requete DELETE "$API_PREFIX/session" -b "$JAR1" -H @-)
+  c=$(printf '%s: %s\n' "$H_CSRF" "${CSRF1,,}" | requete DELETE "$API_PREFIX/session" -b "$JAR1" -H @-)
   if [ "${CSRF1,,}" = "$CSRF1" ]; then nd web.csrf.casse "jeton déjà en minuscules"; else attendu web.csrf.casse "$c" 403 csrf_failed; fi
-  c=$(printf 'X-CSRF-Token: %s\n' "$CSRF1" | requete DELETE "$API_PREFIX/session" -b "$JAR1" -H @- -H 'X-HTTP-Method-Override: GET')
+  # Bon jeton sous l'ancien nom (X-CSRF-Token, A43) : sans effet, 403.
+  c=$(printf 'X-CSRF-Token: %s\n' "$CSRF1" | requete DELETE "$API_PREFIX/session" -b "$JAR1" -H @-)
+  attendu web.csrf.ancien-nom "$c" 403 csrf_failed
+  c=$(printf '%s: %s\n' "$H_CSRF" "$CSRF1" | requete DELETE "$API_PREFIX/session" -b "$JAR1" -H @- -H 'X-HTTP-Method-Override: GET')
   # La requête ci-dessus a fermé la session 1 si elle a été prise pour un DELETE (attendu).
   if [ "$c" = 204 ]; then ok web.fermeture "DELETE avec le bon jeton : 204 (X-HTTP-Method-Override ignoré)"
   else ko web.fermeture "DELETE avec le bon jeton : $c"; fi
@@ -1024,7 +1118,14 @@ if joue web; then
   c=$(requete GET "$API_PREFIX/whoami" -b "$JAR2" -H 'Origin: https://att-autre.example')
   if grep -qi '^access-control-allow' "$TMP/h"; then ko web.cors.lecture "réponse lisible par une autre origine"
   else ok web.cors.lecture "whoami par cookie depuis une autre origine : $c, aucun Access-Control-Allow-* (csrf_token illisible)"; fi
-  c=$(printf 'X-CSRF-Token: %s\n' "$CSRF2" | requete DELETE "$API_PREFIX/session" -b "$JAR2" -H @-)
+  # Réponse qui porte un secret (csrf_token), demandée compressée : jamais compressée (BREACH).
+  c=$(requete GET "$API_PREFIX/whoami" -b "$JAR2" -H 'Accept-Encoding: gzip, deflate, br, zstd')
+  if [ "$c" = 200 ] && [ -z "$(entete content-encoding)" ] && grep -q '"csrf_token"' "$TMP/corps"; then
+    ok web.compression "whoami par cookie, Accept-Encoding : csrf_token rendu non compressé"
+  else ko web.compression "$c, Content-Encoding « $(entete content-encoding) »"; fi
+  : > "$TMP/corps"
+  # Nom de l'en-tête en minuscules : les noms d'en-têtes sont insensibles à la casse.
+  c=$(printf '%s: %s\n' "${H_CSRF,,}" "$CSRF2" | requete DELETE "$API_PREFIX/session" -b "$JAR2" -H @-)
   attendu web.fermeture.2 "$c" 204
   CSRF1="" CSRF2="" v2=""
   for j in "$JAR1" "$JAR2"; do [ -f "$j" ] && shred -u "$j"; done
