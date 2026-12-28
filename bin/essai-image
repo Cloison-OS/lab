@@ -32,7 +32,7 @@
 #      généralisation (hostid, GUID du pool, compte de construction), journal de cloison-init,
 #      compte initial hors de wheel et de cloison-admin, compte d'administration dans
 #      cloison-admin seulement, sans shell ;
-#   8. route d'état (A38.2, cloisonos#57) : la même VM redémarre avec un seed neuf, dont runcmd
+#   8. route d'état (A38.2, cloisonos#57) : la même VM redémarre ; un script rc déposé par le seed
 #      arrête le résolveur puis change les réglages de l'API (rc.conf.d) à heures fixes. Vu de
 #      l'extérieur : 503 avec le corps de l'état, 200 forcé (status.unhealthy_code), 204 sans
 #      corps (status.public), avec et sans session.
@@ -324,6 +324,29 @@ write_files:
   - path: /var/db/essai-image
     content: "$IID\n"
     permissions: "0600"
+  # Étape 10 (route d'état) : agit au second démarrage seulement, l'appliance étant initialisée.
+  - path: /usr/local/etc/rc.d/essai_etat
+    permissions: "0555"
+    content: |
+      #!/bin/sh
+      # PROVIDE: essai_etat
+      # REQUIRE: LOGIN
+      case "\$1" in *start) ;; *) exit 0 ;; esac
+      [ -e /var/db/cloison-console/initialized ] || exit 0
+      /usr/sbin/daemon -f /bin/sh /var/db/essai-etat.sh
+  - path: /var/db/essai-etat.sh
+    permissions: "0700"
+    content: |
+      reglage() { echo "\$1" >> /etc/rc.conf.d/cloison_apid; service cloison_apid restart; }
+      sleep 90
+      service local_unbound stop
+      sleep 260
+      service local_unbound start
+      reglage cloison_apid_status_unhealthy_code=200
+      sleep 60
+      service local_unbound stop
+      sleep 260
+      reglage cloison_apid_status_public=false
 runcmd:
   - [/bin/sh, -c, "echo $IID > /var/db/essai-image.runcmd"]
 EOF
@@ -1163,9 +1186,10 @@ case "$o" in *"depuis 10.0.3.2"*) ok api.relais "cloison-authd voit l'origine 10
 esac
 
 # 10. Route d'état : panne et réglages (A38.2, cloisonos#57) ------------------------------------
-# L'instance n'a ni SSH ni shell : c'est un seed neuf (nouvel instance-id, Flex) qui dépose un
-# script et le lance par runcmd. Il arrête le résolveur local, puis change les réglages dans
-# rc.conf.d et redémarre l'API, à heures fixes ; chaque état tient assez longtemps pour une
+# L'instance n'a ni SSH ni shell, et cloison-init n'applique qu'un seed par instance : le seed de
+# l'essai (Flex) a déposé un script rc, essai_etat, sans effet au premier démarrage (appliance non
+# initialisée). Au second, il arrête le résolveur local, puis change les réglages dans rc.conf.d
+# et redémarre l'API, à heures fixes ; chaque état tient assez longtemps pour une
 # connexion (code TOTP d'une période neuve) et les requêtes. Délais de cloison-apid (paquet
 # status) : un résolveur déjà vu sain est unhealthy après 2 min de défaut.
 # attendre_etat <ERE du code et du corps> <délai> : interroge status sans session, toutes les 3 s.
@@ -1191,28 +1215,6 @@ detail_session() {
 cli_publique() { o=$(cli -fingerprint "$RFP" -public status) && rc=0 || rc=$?; }
 if [ "$API_VUE" = 1 ] && [ -n "$ADMIN" ]; then
   step "Route d'état : panne du résolveur et réglages de l'exploitant"
-  printf 'instance-id: %s-etat\nlocal-hostname: %s\n' "$IID" "$HOTE" > "$D/seed/meta-data"
-  cat > "$D/seed/user-data" <<EOF
-#cloud-config
-hostname: $HOTE
-write_files:
-  - path: /var/db/essai-etat.sh
-    permissions: "0700"
-    content: |
-      reglage() { echo "\$1" >> /etc/rc.conf.d/cloison_apid; service cloison_apid restart; }
-      sleep 90
-      service local_unbound stop
-      sleep 260
-      service local_unbound start
-      reglage cloison_apid_status_unhealthy_code=200
-      sleep 60
-      service local_unbound stop
-      sleep 260
-      reglage cloison_apid_status_public=false
-runcmd:
-  - [/usr/sbin/daemon, -f, /bin/sh, /var/db/essai-etat.sh]
-EOF
-  lab seed "$VM" >/dev/null
   CONSOLE_POS=$(stat -c %s "$D/serial.log")
   lab start "$VM"
   console_attendre "$PC_INVITE_LOGIN" 600 || ko etat.demarrage "invite de connexion absente après 10 min"
