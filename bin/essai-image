@@ -338,12 +338,16 @@ fait groupes "$(id -Gn cloisonsecret)"
 fait reseau "$(procstat -h files "$pid" | grep -cE 'TCP|UDP')"
 fait limites "$(procstat -h rlimit "$pid" | awk '/memorylocked|coredump/ { print $3, $4, $6 }' | xargs)"
 fait mlock "$(sysctl -n security.bsd.unprivileged_mlock)"
-fait nobody "$(demande 65534 65534 API-CHAIN)"
+# nc ne dit pas pourquoi il échoue : aucune réponse, et socket fermé en écriture (access(2)).
+fait nobody "$(demande 65534 65534 API-CHAIN) $(chroot -u 65534 -g 65534 -G 65534 / /bin/test -w $S && echo ouvert || echo fermé)"
 fait root "$(demande 0 0 API-CHAIN)"
 fait relais "$(demande 602 600 API-CHAIN)"
 fait api "$(demande 600 600 API-CHAIN)"
 for op in KEK DEK CA-KEY SIGN; do fait "op.$op" "$(demande 600 600 $op)"; done
-fait lecture "$(chroot -u 600 -g 600 -G 602 / /bin/ls /var/db/cloison-secretd /var/db/cloison-secretd-key 2>&1 | grep -vc 'Permission denied')"
+# Ce que l'utilisateur de l'API peut lister : son répertoire (témoin), et rien de cloison-secretd.
+l=""; for d in cloison-api cloison-secretd cloison-secretd-key; do
+  chroot -u 600 -g 600 -G 602 / /bin/ls /var/db/$d >/dev/null 2>&1 && l="$l $d"; done
+fait lecture "${l# }"
 fait dataset "$(zfs list -H -o mounted,exec,setuid,mountpoint | awk '$4 == "/var/db/cloison-secretd-key" { print $1, $2, $3 }')"
 racine=$(sha256 -q /var/db/cloison-secretd/root.crt)
 # Panne : l'API sert toujours ; relancée pendant la panne, elle attend ; elle reprend seule.
@@ -1308,13 +1312,13 @@ else
   eq secretd.reseau "$(val secretd.reseau)" 0
   si secretd.limites "mlock réservé à root ; $(val secretd.limites)" "mlock $(val secretd.mlock) ; $(val secretd.limites)" \
     contient "$(val secretd.mlock) $(val secretd.limites)" '^0 coredumpsize 0 0 memorylocked 65536 65536$'
-  si secretd.nobody "nobody : socket fermé" "$(val secretd.nobody)" contient "$(val secretd.nobody)" '[Pp]ermission denied'
+  si secretd.nobody "nobody : socket fermé, aucune réponse" "$(val secretd.nobody)" contient "$(val secretd.nobody)" '^ ?fermé$'
   R_DENIED="CLOISON-SECRETD/1 REFUSED denied" R_OP="CLOISON-SECRETD/1 REFUSED operation"
   eq secretd.root "$(val secretd.root)" "$R_DENIED"
   eq secretd.autre.uid "$(val secretd.relais)" "$R_DENIED"
   si secretd.api "l'uid de l'API est servi" "$(val secretd.api)" contient "$(val secretd.api)" '^CLOISON-SECRETD/1 OK [0-9]+$'
   eq secretd.operations "$(for op in KEK DEK CA-KEY SIGN; do val "secretd.op.$op"; done | sort -u)" "$R_OP"
-  eq secretd.lecture "$(val secretd.lecture)" 0
+  eq secretd.lecture "$(val secretd.lecture)" cloison-api
   eq secretd.dataset "$(val secretd.dataset)" "yes off off"
   eq secretd.panne.servie "$(val secretd.panne.servie)" oui
   eq secretd.panne.relance "$(val secretd.panne.relance)" attend
