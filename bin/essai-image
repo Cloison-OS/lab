@@ -31,7 +31,11 @@
 #      aucun interpréteur (liste du contrôle bloquant de finalize, dépôt build), aucun SSH,
 #      généralisation (hostid, GUID du pool, compte de construction), journal de cloison-init,
 #      compte initial hors de wheel et de cloison-admin, compte d'administration dans
-#      cloison-admin seulement, sans shell.
+#      cloison-admin seulement, sans shell ;
+#   8. route d'état (A38.2, cloisonos#57) : la même VM redémarre avec un seed neuf, dont runcmd
+#      arrête le résolveur puis change les réglages de l'API (rc.conf.d) à heures fixes. Vu de
+#      l'extérieur : 503 avec le corps de l'état, 200 forcé (status.unhealthy_code), 204 sans
+#      corps (status.public), avec et sans session.
 # Rapport dans essais/<image>-<horodatage>/ (non versionné) : rapport.txt, journal de l'essai,
 # consoles série (secrets du compte initial retirés), chaîne présentée. Code de sortie 1 si un
 # contrôle échoue ; une étape « non disponible » n'est pas comptée comme réussie.
@@ -51,7 +55,8 @@ set -euo pipefail
 
 # Banc visé : celui du script, ou LAB_BANC (script lancé depuis un worktree, banc du clone principal).
 LAB=$(readlink -m "${LAB_BANC:-$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)}")
-LABCMD=$LAB/bin/lab
+export LAB_BANC=$LAB
+LABCMD=$(dirname "$(readlink -f "$0")")/lab
 BUILD=$(readlink -m "${CLOISON_BUILD:-$HOME/cloisonos/github/build}")
 # Noms des VM : ESSAI_VM (défaut essai ; préfixe propre à un essai mené en parallèle d'un autre).
 VM=${ESSAI_VM:-essai}
@@ -451,6 +456,33 @@ erreur() {
   if [ "$2" = "$3" ] && probleme "$4"; then ok "$1" "$2 $4 (problem+json)"
   else ko "$1" "$2, attendu $3 $4 : $(entete content-type), $(head -c 160 "$TMP/corps")"; fi
 }
+# sans <fichier> <ERE> : vrai si l'expression n'y est pas.
+sans() { ! grep -Eq -- "$2" "$1"; }
+# Route d'état publique (A38.2, cloisonos#57). etat_minimal <code HTTP> : la dernière réponse est
+# l'état minimal, exactement trois membres, nom court du seed, no-store, et son code répond à
+# l'état : 200 (healthy, degraded) ou 503 avec Retry-After (unhealthy). L'état dépend du réseau
+# du poste (DNS over TLS, NTS) : les deux codes sont admis, jamais un corps incohérent.
+ETAT='"(healthy|degraded|unhealthy)"'
+etat_minimal() {
+  grep -Eqx "\{\"status\":$ETAT,\"name\":\"$HOTE\",\"components\":\{\"dns\":$ETAT,\"ntp\":$ETAT\}\}" "$TMP/corps" &&
+    etat_code "$1"
+}
+# etat_detail <code HTTP> : le détail authentifié, avec identifiant de machine et UUID de la VM.
+etat_detail() {
+  local m
+  for m in '"product":"CloisonOS"' '"version":"' '"time_sync":"' '"dns":\{"state":"' '"machine_id":"[0-9a-f]{32}"' \
+      "\"vm_uuid\":\"$(cat "$D/uuid" 2>/dev/null || echo absent)\""; do
+    grep -Eq -- "$m" "$TMP/corps" || return 1
+  done
+  etat_code "$1"
+}
+etat_code() {
+  contient "$(entete content-type)" '^application/json' || return 1
+  [ "$(entete cache-control)" = no-store ] || return 1
+  if grep -q '^{"status":"unhealthy"' "$TMP/corps"; then [ "$1" = 503 ] && [ "$(entete retry-after)" = 30 ]
+  else [ "$1" = 200 ] && [ -z "$(entete retry-after)" ]; fi
+}
+etat_vu() { head -c 420 "$TMP/corps" | tr -d '\n'; }
 API_VUE=0 WEB_AVANT=""
 if [ -n "$RFP" ]; then
   API_VUE=1
@@ -460,6 +492,8 @@ if [ -n "$RFP" ]; then
   ct=$(entete content-type) ra=$(entete retry-after)
   if [ "$c" = 503 ] && probleme not_initialized && [ -n "$ra" ]; then
     ok api.fermee "503 not_initialized, $ct, Retry-After $ra"
+    si api.fermee.etat "aucun état ni nom avant l'initialisation" "$(head -c 200 "$TMP/corps")" \
+      sans "$TMP/corps" "components|$HOTE"
   else
     ko api.fermee "$c, Content-Type « $ct », Retry-After « $ra », $(head -c 160 "$TMP/corps")"
   fi
@@ -661,7 +695,17 @@ console_attendre "$PC_INVITE_LOGIN" 30 || true
 # 7. API ouverte -------------------------------------------------------------------------------
 step "API à travers le relais ($API_PREFIX), appliance initialisée"
 if [ "$API_VUE" = 1 ]; then
-  eq api.status "$(requete "$MGMT" GET "$API_PREFIX/status")" 401
+  # Route d'état publique (A38.2) : état minimal sans session, rien de plus.
+  c=$(requete "$MGMT" GET "$API_PREFIX/status")
+  si api.status "$c sans session : $(etat_vu)" "$c $(entete content-type) : $(etat_vu)" etat_minimal "$c"
+  c=$(requete "$MGMT" HEAD "$API_PREFIX/status" --head)
+  si api.status.head "HEAD : $c, sans corps" "$c" contient "$c" '^(200|503)$'
+  # Session présentée mais inconnue : 401, jamais l'état minimal.
+  c=$(requete "$MGMT" GET "$API_PREFIX/status" -H 'Authorization: Bearer essai-inconnu')
+  erreur api.status.jeton "$c" 401 invalid_token
+  c=$(requete "$MGMT" GET "$API_PREFIX/status" -b '__Host-cloison-session=essai-inconnu')
+  erreur api.status.cookie "$c" 401 invalid_token
+  eq api.whoami "$(requete "$MGMT" GET "$API_PREFIX/whoami")" 401
   hd=$(tr -d '\r' < "$TMP/h" | tr '[:upper:]' '[:lower:]')
   manque=""
   for e in "strict-transport-security: max-age=" "x-content-type-options: nosniff" "referrer-policy: no-referrer" \
@@ -674,7 +718,6 @@ if [ "$API_VUE" = 1 ]; then
     "absents :$manque" [ -z "$manque" ]
   si api.erreur "RFC 9457 unauthenticated" "$(entete content-type) $(head -c 200 "$TMP/corps")" \
     probleme unauthenticated
-  eq api.whoami "$(requete "$MGMT" GET "$API_PREFIX/whoami")" 401
   eq api.automatic "$(requete "$MGMT" GET "$API_PREFIX/enclaves/automatic")" 401
   eq api.methode "$(requete "$MGMT" PUT "$API_PREFIX/status")" 405
   si api.allow "Allow: GET" "en-tête Allow: GET absent" grep -qi '^allow: GET' "$TMP/h"
@@ -751,7 +794,7 @@ if [ "$API_VUE" = 1 ]; then
     --data '{"user":"essai-inconnu","password":"essai","code":"000000"}')
   ms=$(( ($(date +%s%N) - t1) / 1000000 ))
   if [ "$c" = 401 ] && [ "$ms" -ge 1500 ]; then ok api.session "401 après $ms ms"; else ko api.session "$c après $ms ms"; fi
-  eq api.nom "$(requete "$HOTE" GET "$API_PREFIX/status")" 401
+  eq api.nom "$(requete "$HOTE" GET "$API_PREFIX/whoami")" 401
   # Témoins négatifs : nom absent du certificat, autre racine, TLS 1.2.
   c=$(requete 127.0.0.1 GET "$API_PREFIX/status")
   si api.nom.refus "127.0.0.1 refusé (absent du certificat)" "$c" [ "$c" = curl60 ]
@@ -805,7 +848,8 @@ if [ "$API_VUE" = 1 ] && [ -n "$ADMIN" ]; then
     c=$(printf 'Authorization: Bearer %s\n' "$TOK" | requete "$MGMT" GET "$API_PREFIX/whoami" -H @-)
     if [ "$c" = 200 ] && grep -q "\"user\":\"$ADMIN\"" "$TMP/corps"; then ok admin.api.whoami "200, compte $ADMIN"
     else ko admin.api.whoami "$c $(head -c 160 "$TMP/corps")"; fi
-    eq admin.api.status "$(printf 'Authorization: Bearer %s\n' "$TOK" | requete "$MGMT" GET "$API_PREFIX/status" -H @-)" 200
+    c=$(printf 'Authorization: Bearer %s\n' "$TOK" | requete "$MGMT" GET "$API_PREFIX/status" -H @-)
+    si admin.api.status "$c, détail : $(etat_vu)" "$c : $(etat_vu)" etat_detail "$c"
     # Objets automatiques (A32.8) et désignation (A32.1 à A32.3) : vue globale, Enclave par son
     # nom (aucun tunnel déclaré : 404), mot réservé refusé.
     c=$(printf 'Authorization: Bearer %s\n' "$TOK" | requete "$MGMT" GET "$API_PREFIX/enclaves/automatic" -H @-)
@@ -814,6 +858,7 @@ if [ "$API_VUE" = 1 ] && [ -n "$ADMIN" ]; then
     erreur admin.api.designation "$(printf 'Authorization: Bearer %s\n' "$TOK" | requete "$MGMT" GET "$API_PREFIX/enclaves/edge/automatic" -H @-)" 404 not_found
     erreur admin.api.reserve "$(printf 'Authorization: Bearer %s\n' "$TOK" | requete "$MGMT" GET "$API_PREFIX/enclaves/automatic/automatic" -H @-)" 400 reserved_name
     eq admin.api.logout "$(printf 'Authorization: Bearer %s\n' "$TOK" | requete "$MGMT" DELETE "$API_PREFIX/session" -H @-)" 204
+    erreur admin.api.status.ferme "$(printf 'Authorization: Bearer %s\n' "$TOK" | requete "$MGMT" GET "$API_PREFIX/status" -H @-)" 401 invalid_token
   fi
   TOK=""
   # CLI : binaire de test (-stdin), session dans un répertoire propre à l'essai.
@@ -827,6 +872,8 @@ if [ "$API_VUE" = 1 ] && [ -n "$ADMIN" ]; then
     si admin.cli.whoami "cloison whoami : $ADMIN" "code $rc : $(printf '%s' "$o" | tail -1)" contient "$o" "$ADMIN"
     o=$(cli status) && rc=0 || rc=$?
     si admin.cli.status "cloison status : $(printf '%s' "$o" | head -1)" "code $rc : $(printf '%s' "$o" | tail -1)" [ "$rc" = 0 ]
+    o=$(cli -public status) && rc=0 || rc=$?
+    si admin.cli.public "cloison -public status : $(printf '%s' "$o" | tr '\n' ' ')" "code $rc : $(printf '%s' "$o" | tail -1)" [ "$rc" = 0 ]
     o=$(cli logout) && rc=0 || rc=$?
     si admin.cli.logout "cloison logout : jeton révoqué" "code $rc : $(printf '%s' "$o" | tail -1)" [ "$rc" = 0 ]
   else
@@ -847,7 +894,8 @@ if [ "$API_VUE" = 1 ] && [ -n "$ADMIN" ]; then
     if [ "$c" = 200 ] && grep -q "\"user\":\"$ADMIN\"" "$TMP/corps" && grep -q '"csrf_token"' "$TMP/corps"; then
       ok admin.web.whoami "whoami par cookie : 200, $ADMIN, csrf_token rendu"
     else ko admin.web.whoami "$c"; fi
-    eq admin.web.status "$(requete "$MGMT" GET "$API_PREFIX/status" -b "$TMP/jar")" 200
+    c=$(requete "$MGMT" GET "$API_PREFIX/status" -b "$TMP/jar")
+    si admin.web.status "$c par cookie : détail" "$c : $(etat_vu)" etat_detail "$c"
     eq admin.web.csrf "$(requete "$MGMT" DELETE "$API_PREFIX/session" -b "$TMP/jar" -H "Origin: https://$MGMT")" 403
     # Jeton valable sous l'ancien nom (X-CSRF-Token) : sans effet, 403 (A43).
     c=$(printf 'X-CSRF-Token: %s\n' "$CSRF" | requete "$MGMT" DELETE "$API_PREFIX/session" -b "$TMP/jar" -H "Origin: https://$MGMT" -H @-)
@@ -874,7 +922,7 @@ if [ "$API_VUE" = 1 ] && [ -n "$ADMIN" ]; then
 elif [ "$API_VUE" = 1 ]; then
   nd admin.api "compte d'administration non créé"
 fi
-PHRASE="" PHRASE_G="" GRAINE="" SECOURS=() APHRASE="" APHRASE_G="" AGRAINE="" CORPS_S=""
+PHRASE="" PHRASE_G="" GRAINE="" SECOURS=() APHRASE_G="" CORPS_S=""
 
 # 8. Arrêt ACPI ----------------------------------------------------------------------------------
 step "Arrêt ACPI de $VM"
@@ -1114,7 +1162,110 @@ case "$o" in *"depuis 10.0.3.2"*) ok api.relais "cloison-authd voit l'origine 10
   *) if [ "$API_VUE" = 1 ]; then ko api.relais "origine non journalisée ($o)"; else nd api.relais "pas de requête"; fi ;;
 esac
 
-# 10. Export intact ---------------------------------------------------------------------------------
+# 10. Route d'état : panne et réglages (A38.2, cloisonos#57) ------------------------------------
+# L'instance n'a ni SSH ni shell : c'est un seed neuf (nouvel instance-id, Flex) qui dépose un
+# script et le lance par runcmd. Il arrête le résolveur local, puis change les réglages dans
+# rc.conf.d et redémarre l'API, à heures fixes ; chaque état tient assez longtemps pour une
+# connexion (code TOTP d'une période neuve) et les requêtes. Délais de cloison-apid (paquet
+# status) : un résolveur déjà vu sain est unhealthy après 2 min de défaut.
+# attendre_etat <ERE du code et du corps> <délai> : interroge status sans session, toutes les 3 s.
+attendre_etat() {
+  local fin=$(( $(date +%s) + $2 )) c
+  while [ "$(date +%s)" -lt "$fin" ]; do
+    c=$(requete "$MGMT" GET "$API_PREFIX/status")
+    contient "$c $(cat "$TMP/corps" 2>/dev/null)" "$1" && return 0
+    sleep 3
+  done
+  return 1
+}
+# detail_session : ouvre une session, lit status avec elle ; code HTTP dans DETAIL_C, corps dans
+# $TMP/corps ; jeton gardé dans TOK.
+DETAIL_C=""
+detail_session() {
+  session_admin "$APHRASE"
+  printf '%s' "$CORPS_S" | requete "$MGMT" POST "$API_PREFIX/session" -H 'Content-Type: application/json' --data-binary @- >/dev/null
+  TOK=$(sed -n 's/.*"token":"\([^"]*\)".*/\1/p' "$TMP/corps"); : > "$TMP/corps"; CORPS_S=""
+  DETAIL_C=$(printf 'Authorization: Bearer %s\n' "$TOK" | requete "$MGMT" GET "$API_PREFIX/status" -H @-)
+}
+# cli_publique : cloison -public status ; sortie dans o, code dans rc.
+cli_publique() { o=$(cli -fingerprint "$RFP" -public status) && rc=0 || rc=$?; }
+if [ "$API_VUE" = 1 ] && [ -n "$ADMIN" ]; then
+  step "Route d'état : panne du résolveur et réglages de l'exploitant"
+  printf 'instance-id: %s-etat\nlocal-hostname: %s\n' "$IID" "$HOTE" > "$D/seed/meta-data"
+  cat > "$D/seed/user-data" <<EOF
+#cloud-config
+hostname: $HOTE
+write_files:
+  - path: /var/db/essai-etat.sh
+    permissions: "0700"
+    content: |
+      reglage() { echo "\$1" >> /etc/rc.conf.d/cloison_apid; service cloison_apid restart; }
+      sleep 90
+      service local_unbound stop
+      sleep 260
+      service local_unbound start
+      reglage cloison_apid_status_unhealthy_code=200
+      sleep 60
+      service local_unbound stop
+      sleep 260
+      reglage cloison_apid_status_public=false
+runcmd:
+  - [/usr/sbin/daemon, -f, /bin/sh, /var/db/essai-etat.sh]
+EOF
+  lab seed "$VM" >/dev/null
+  CONSOLE_POS=$(stat -c %s "$D/serial.log")
+  lab start "$VM"
+  console_attendre "$PC_INVITE_LOGIN" 600 || ko etat.demarrage "invite de connexion absente après 10 min"
+  if ! attendre_etat '^200 .*"dns":"healthy"' 85; then
+    nd etat.panne "résolveur jamais sain sur ce poste (DNS over TLS sortant ?) : panne non jouable ; $(etat_vu)"
+  else
+    ok etat.demarrage "redémarrage : $(etat_vu)"
+    # Panne récente : degraded, toujours 200. Puis unhealthy : 503 avec le corps de l'état.
+    if attendre_etat '^200 .*"dns":"degraded"' 120; then ok etat.degrade "résolveur arrêté : 200, $(etat_vu)"
+    else ko etat.degrade "aucun état dégradé en 200 après l'arrêt du résolveur : $(etat_vu)"; fi
+    if attendre_etat '^503 .*"dns":"unhealthy"' 180; then
+      si etat.503 "503 avec corps, $(entete content-type), Retry-After $(entete retry-after) : $(etat_vu)" "$(etat_vu)" etat_minimal 503
+      detail_session
+      si etat.503.detail "avec une session : $DETAIL_C, $(etat_vu)" "$DETAIL_C : $(etat_vu)" etat_detail "$DETAIL_C"
+      eq etat.503.api "$(printf 'Authorization: Bearer %s\n' "$TOK" | requete "$MGMT" GET "$API_PREFIX/whoami" -H @-)" 200
+      if [ -n "$CLI" ] && [ -x "$CLI" ]; then
+        cli_publique
+        if [ "$rc" = 0 ] && contient "$o" 'en d.+faut'; then ok etat.503.cli "cloison -public status : $(printf '%s' "$o" | tr '\n' ' ')"
+        else ko etat.503.cli "code $rc : $(printf '%s' "$o" | tail -1)"; fi
+      fi
+    else ko etat.503 "aucun 503 après la panne du résolveur : $(etat_vu)"; fi
+    # status.unhealthy_code=200 : même état, code 200, sans Retry-After.
+    if attendre_etat '^200 .*"status":"unhealthy"' 480; then
+      if [ -z "$(entete retry-after)" ]; then ok etat.200 "status.unhealthy_code=200 : 200, $(etat_vu)"
+      else ko etat.200 "200 avec Retry-After $(entete retry-after)"; fi
+      detail_session
+      if [ "$DETAIL_C" = 200 ] && grep -q '^{"status":"unhealthy".*"machine_id"' "$TMP/corps"; then ok etat.200.detail "avec une session : 200, unhealthy"
+      else ko etat.200.detail "$DETAIL_C : $(etat_vu)"; fi
+    else ko etat.200 "pas d'état unhealthy en 200 : $(etat_vu)"; fi
+    # status.public=false : 204 sans corps à toute requête sans session ; détail inchangé avec.
+    if attendre_etat '^204 ' 300; then
+      if [ ! -s "$TMP/corps" ] && [ -z "$(entete content-type)" ] && [ "$(entete cache-control)" = no-store ]; then
+        ok etat.204 "status.public=false : 204, ni corps ni Content-Type, no-store"
+      else ko etat.204 "204, Content-Type « $(entete content-type) », Cache-Control « $(entete cache-control) », $(etat_vu)"; fi
+      erreur etat.204.jeton "$(requete "$MGMT" GET "$API_PREFIX/status" -H 'Authorization: Bearer essai-inconnu')" 401 invalid_token
+      detail_session
+      if [ "$DETAIL_C" = 200 ] && grep -q '"machine_id"' "$TMP/corps"; then ok etat.204.detail "avec une session : 200, détail"
+      else ko etat.204.detail "$DETAIL_C : $(etat_vu)"; fi
+      if [ -n "$CLI" ] && [ -x "$CLI" ]; then
+        cli_publique
+        if [ "$rc" != 0 ] && contient "$o" 'status\.public'; then ok etat.204.cli "cloison -public status : $(printf '%s' "$o" | tail -1)"
+        else ko etat.204.cli "code $rc : $(printf '%s' "$o" | tail -1)"; fi
+      fi
+    else ko etat.204 "pas de 204 : $(etat_vu)"; fi
+  fi
+  TOK=""
+  eq etat.arret "$(lab stop "$VM")" "arrêtée"
+else
+  nd etat.reglages "compte d'administration non créé"
+fi
+APHRASE="" AGRAINE="" CORPS_S=""
+
+# 11. Export intact ---------------------------------------------------------------------------------
 step "Export intact"
 H1=$(sha256sum "$QCOW" | cut -c1-64)
 eq export.intact "$H1" "$H0"

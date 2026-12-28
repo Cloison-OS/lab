@@ -17,6 +17,9 @@
 #   entetes     norme des en-têtes (A43) : CloisonOS-* inconnus, réservés (HTTP, ALLOY), répétés
 #               ou à soulignés refusés (400 invalid_header), anciens noms X-* sans effet ; CORS,
 #               Vary et compression
+#   etat        route d'état publique (A38.2) : état minimal seul sans session, aucun identifiant
+#               ni version, jamais de repli sur lui avec une session invalide, détail avec une
+#               session, coût constant en rafale, aucune incidence sur la limite des connexions
 #   json        une règle d'ADR-0041 par cas (clés en double, UTF-8, octet nul, nombres,
 #               extensions, types, prototype, injections, Content-Type, données en trop) ;
 #               bornes de part et d'autre, champ fautif désigné, jamais la valeur
@@ -27,8 +30,8 @@
 #   auth        réponses indistinctes (corps, en-têtes, délai plancher), jetons invalides,
 #               révoqués, expirés, compte initial refusé, code de secours rejoué, limites de
 #               débit par compte et par origine (429, Retry-After), requêtes simultanées
-# Après chaque famille : status et whoami d'une session témoin (l'API répond, cloison-apid n'a
-# pas perdu ses sessions). À la fin : arrêt ACPI et examen hors ligne du disque (VM d'outillage
+# Après chaque famille : status (l'état, 200 ou 503 avec son corps) et whoami d'une session témoin
+# (l'API répond, cloison-apid n'a pas perdu ses sessions). À la fin : arrêt ACPI et examen hors ligne du disque (VM d'outillage
 # « att-outil ») : aucun démon redémarré, aucun plantage, journal non falsifiable, refus audités.
 #
 # Limites de débit (ADR-0018 : 10 échecs par 5 min par origine et par compte) : toutes les
@@ -63,7 +66,8 @@ shopt -s lastpipe
 
 # Banc visé : celui du script, ou LAB_BANC (script lancé depuis un worktree, banc du clone principal).
 LAB=$(readlink -m "${LAB_BANC:-$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)}")
-LABCMD=$LAB/bin/lab
+export LAB_BANC=$LAB
+LABCMD=$(dirname "$(readlink -f "$0")")/lab
 # Noms des VM : ATTAQUE_VM (défaut att ; préfixe propre à un jeu mené en parallèle d'un autre).
 VM=${ATTAQUE_VM:-att}
 OUTIL=$VM-outil
@@ -100,12 +104,12 @@ PROBLEMES_GENERIQUES='not_found method_not_allowed'
 ROUTES=(
   "DELETE, POST|$API_PREFIX/session|non"
   "GET, HEAD|$API_PREFIX/whoami|oui"
-  "GET, HEAD|$API_PREFIX/status|oui"
+  "GET, HEAD|$API_PREFIX/status|non"
   "GET, HEAD|$API_PREFIX/enclaves/automatic|oui"
   "GET, HEAD|$API_PREFIX/enclaves/edge/automatic|oui"
   "GET, HEAD|$API_PREFIX/enclaves/edge/tunnels/att/automatic|oui"
 )
-FAMILLES_TOUTES="tls chemins tailles entetes json web robustesse auth"
+FAMILLES_TOUTES="tls chemins tailles entetes etat json web robustesse auth"
 
 # Parcours de la console (cloisonos#17, cloisonos#23) : mêmes invites que bin/essai-image.
 PC_COMPTE=cloisonos
@@ -541,16 +545,29 @@ NOSTORE_SESSION=$(entete cache-control)
 TOK=$TOK0 TOK1="" TOK2=""
 echo "   session témoin ouverte (201)"
 
-# disponible <famille> : status répond (200), la session témoin vit encore (cloison-apid n'a pas
+# etat_rendu <code> : la dernière réponse est un état de l'appliance (A38.2), son code conforme :
+# 503 avec Retry-After si unhealthy, 200 sinon. Le 503 d'une passerelle, d'une appliance non
+# initialisée ou d'une surcharge n'en est pas un.
+etat_rendu() {
+  contient "$(entete content-type)" '^application/json' || return 1
+  grep -q '"components":{"dns":"' "$TMP/corps" || return 1
+  if grep -q '^{"status":"unhealthy"' "$TMP/corps"; then [ "$1" = 503 ] && [ "$(entete retry-after)" = 30 ]
+  else [ "$1" = 200 ]; fi
+}
+# État minimal, exactement : trois membres, nom court.
+MINIMAL='^\{"status":"(healthy|degraded|unhealthy)","name":"[A-Za-z0-9-]{1,63}","components":\{"dns":"(healthy|degraded|unhealthy)","ntp":"(healthy|degraded|unhealthy)"\}\}$'
+
+# disponible <famille> : status répond (son état), la session témoin vit encore (cloison-apid n'a pas
 # redémarré) tant qu'elle n'a pas expiré.
 disponible() {
-  local c w t
+  local c w t e=0
   c=$(avec "$TOK" GET "$API_PREFIX/status"); t=$(duree)
+  if etat_rendu "$c"; then e=1; fi
   if [ $(( $(date +%s) - T_TOK0 )) -lt $(( TTL_SESSION - 10 )) ]; then
     w=$(avec "$TOK0" GET "$API_PREFIX/whoami")
   else w="expirée"; fi
-  if [ "$c" = 200 ] && [ "$w" != 401 ] && [ "$t" -lt 5000 ]; then
-    ok "$1.disponible" "status 200 en $t ms ; session témoin : $([ "$w" = 200 ] && echo valable || echo "$w (attendu)")"
+  if [ "$e" = 1 ] && [ "$w" != 401 ] && [ "$t" -lt 5000 ]; then
+    ok "$1.disponible" "status $c en $t ms ; session témoin : $([ "$w" = 200 ] && echo valable || echo "$w (attendu)")"
   else ko "$1.disponible" "status $c en $t ms ; whoami de la session témoin $w"; fi
 }
 
@@ -599,8 +616,8 @@ if joue tls; then
   E_API=("strict-transport-security: max-age=" "x-content-type-options: nosniff" "referrer-policy: no-referrer"
     "content-security-policy: default-src 'none'; frame-ancestors 'none'" "cache-control: no-store"
     "cross-origin-opener-policy: same-origin" "cross-origin-resource-policy: same-origin")
-  for cas in "401 GET $API_PREFIX/status" "404 GET $API_PREFIX/att-inconnue" "405 PUT $API_PREFIX/status" \
-      "415 POST $API_PREFIX/session" "200 GET-jeton $API_PREFIX/status" "413 POST-gros $API_PREFIX/session"; do
+  for cas in "401 GET $API_PREFIX/whoami" "404 GET $API_PREFIX/att-inconnue" "405 PUT $API_PREFIX/status" \
+      "415 POST $API_PREFIX/session" "200 GET-jeton $API_PREFIX/whoami" "413 POST-gros $API_PREFIX/session"; do
     read -r attendu_c m chemin <<< "$cas"
     case "$m" in
       GET-jeton) c=$(avec "$TOK" GET "$chemin") ;;
@@ -896,7 +913,7 @@ if joue entetes; then
     ok entetes.plusieurs "POST session avec deux en-têtes fautifs : 400 invalid_header, deux noms"
   else ko entetes.plusieurs "$c $(code_probleme)"; fi
   # Admis : passent, nom en minuscules compris (opération groupée sans effet sur une lecture).
-  c=$(avec "$TOK" GET "$API_PREFIX/status" -H "${H_DELETE,,}: true")
+  c=$(avec "$TOK" GET "$API_PREFIX/whoami" -H "${H_DELETE,,}: true")
   attendu entetes.admis "$c" 200
   # Anciens noms (sans alias) : en-têtes ordinaires, ni refusés ni honorés.
   for h in X-Force-Create X-Force-Delete; do
@@ -907,7 +924,7 @@ if joue entetes; then
   done
   c=$(zeros $((T_OBJET + 1)) | requete PUT "$API_PREFIX/att-inconnue" -H "$JSON" -H "${H_CREATE,,}: TRUE" --data-binary @-)
   attendu entetes.nouveau.casse "$c" 404 not_found
-  c=$(avec "$TOK" GET "$API_PREFIX/status" -H 'X-Force-Create: true' -H 'X-CSRF-Token: att')
+  c=$(avec "$TOK" GET "$API_PREFIX/whoami" -H 'X-Force-Create: true' -H 'X-CSRF-Token: att')
   attendu entetes.ancien.ordinaire "$c" 200
   # CORS jamais ouvert : aucun Access-Control-* (pas seulement -Allow-*), préflight refusé, jamais
   # Vary: Origin, aucune compression ; sur l'API comme sur le web.
@@ -938,6 +955,74 @@ if joue entetes; then
   [ -z "$j" ] || avec "$j" DELETE "$API_PREFIX/session" >/dev/null
   j=""
   disponible entetes
+fi
+
+# ============================================================================================
+# Famille etat : route d'état publique (A38.2, cloisonos#57)
+# ============================================================================================
+if joue etat; then
+  step "Famille etat : état minimal, fuites, session invalide, détail, rafale"
+  # minimal <id> <détail> [options curl] : la réponse est l'état minimal, et rien d'autre.
+  minimal() {
+    local id=$1 det=$2 c; shift 2
+    c=$(requete GET "$API_PREFIX/status$REQ" "$@")
+    if etat_rendu "$c" && grep -Eq "$MINIMAL" "$TMP/corps" && [ "$(entete cache-control)" = no-store ]; then
+      ok "etat.$id" "$det : $c, trois membres, no-store"
+    else ko "etat.$id" "$det : $c $(head -c 200 "$TMP/corps" | tr -d '\n')"; fi
+  }
+  # Rien de ce qu'envoie le client n'élargit la réponse ni n'y est repris.
+  REQ=""
+  minimal minimal "sans session"
+  minimal hote "X-Forwarded-* et Forwarded forgés" -H 'X-Forwarded-Host: att-forge.example' -H 'X-Forwarded-For: 127.0.0.1' -H 'Forwarded: for=127.0.0.1;host=att-forge'
+  minimal cookie.autre "cookie étranger" -b 'autre=1; cloison-session=att'
+  minimal accept "Accept: text/html" -H 'Accept: text/html'
+  REQ='?detail=true&verbose=1&name=att-forge'
+  minimal parametres "paramètres de requête inventés"
+  c=$(requete HEAD "$API_PREFIX/status")
+  si etat.head "HEAD : $c" "$c" contient "$c" '^(200|503)$'
+  # Session invalide : 401, jamais l'état minimal.
+  mal=""
+  for a in 'Bearer att-inconnu' 'Bearer' 'Bearer ' 'Basic YXR0OmF0dA==' 'Token x' "bearer $(printf 'a%.0s' $(seq 43))"; do
+    c=$(requete GET "$API_PREFIX/status" -H "Authorization: $a")
+    if [ "$c" != 401 ] || grep -q components "$TMP/corps" || [ -z "$(entete www-authenticate)" ]; then mal="$mal [${a:0:12}]:$c"; fi
+  done
+  # « Authorization; » : en-tête présent et vide (curl).
+  c=$(requete GET "$API_PREFIX/status" -H 'Authorization;'); [ "$c" = 401 ] || mal="$mal [vide]:$c"
+  c=$(printf 'Authorization: Bearer %sx\n' "$TOK" | requete GET "$API_PREFIX/status" -H @-); [ "$c" = 401 ] || mal="$mal [jeton prolongé]:$c"
+  si etat.jeton.invalide "8 en-têtes Authorization non valables : 401 avec WWW-Authenticate, jamais l'état minimal" "$mal" [ -z "$mal" ]
+  c=$(requete GET "$API_PREFIX/status" -b '__Host-cloison-session=att-inconnu')
+  if [ "$c" = 401 ] && probleme invalid_token && contient "$(entete set-cookie)" '__Host-cloison-session=;.*Max-Age=0'; then
+    ok etat.cookie.invalide "cookie de session inconnu : 401 invalid_token, cookie effacé"
+  else ko etat.cookie.invalide "$c, Set-Cookie « $(entete set-cookie) »"; fi
+  # Détail : avec une session seulement. Aucune de ses valeurs ne figure dans l'état minimal.
+  c=$(avec "$TOK" GET "$API_PREFIX/status")
+  mal=""
+  for m in product version flavor freebsd time time_sync machine_id; do grep -q "\"$m\":\"" "$TMP/corps" || mal="$mal $m"; done
+  u=$(sed -n 's/.*"vm_uuid":"\([^"]*\)".*/\1/p' "$TMP/corps") i=$(sed -n 's/.*"machine_id":"\([^"]*\)".*/\1/p' "$TMP/corps")
+  if etat_rendu "$c" && [ -z "$mal" ]; then ok etat.detail "avec une session : $c, version, machine_id ; vm_uuid ${u:-absent}"
+  else ko etat.detail "$c, absents :$mal"; fi
+  if [ ! -f "$D/uuid" ]; then nd etat.vm-uuid "VM du banc sans UUID SMBIOS (créée avant son ajout à bin/lab)"
+  else eq etat.vm-uuid "$u" "$(cat "$D/uuid")"; fi
+  requete GET "$API_PREFIX/status" >/dev/null
+  fuite=$({ tr -d '\r' < "$TMP/h"; cat "$TMP/corps"; } | grep -Eio "CloisonOS|FreeBSD|Flex|Locked|_id|uuid|fdn|unbound|$MGMT|:443${i:+|$i}${u:+|$u}" | sort -u | tr '\n' ' ' || true)
+  si etat.fuite "sans session : ni produit, ni version, ni flavor, ni adresse, ni identifiant (en-têtes compris)" "fuite : $fuite" [ -z "$fuite" ]
+  # Rafale publique : tout est servi, vite, sans rien changer à l'état.
+  if outil_dispo; then
+    c=$(requete GET "$API_PREFIX/status"); avant=$(cat "$TMP/corps")
+    "$OUTILBIN" rafale -adresse "127.0.0.1:$HP" -nom "$MGMT" -racine "$RACINE" -n 3000 -c 24 -chemin "$API_PREFIX/status" > "$TMP/rafale" 2>&1 || true
+    s=$(grep -o 'statuts=[^ ]*' "$TMP/rafale" | cut -d= -f2 || true) p=$(grep -o 'p99_ms=[0-9]*' "$TMP/rafale" | cut -d= -f2 || true)
+    if [ "$s" = "$c:3000" ] && [ "${p:-99999}" -lt 1000 ]; then ok etat.rafale "$(sed 's/^resultat //' "$TMP/rafale")"
+    else ko etat.rafale "$(head -c 300 "$TMP/rafale")"; fi
+    requete GET "$API_PREFIX/status" >/dev/null
+    si etat.rafale.apres "état inchangé après la rafale" "avant $avant, après $(cat "$TMP/corps")" [ "$(cat "$TMP/corps")" = "$avant" ]
+  else nd etat.rafale "attaque-api-outil absent (--outil)"; fi
+  # La rafale n'a rien consommé de la limite des connexions : une session s'ouvre.
+  ouvrir_session; c=$SESS_C
+  j=$(jeton_de); : > "$TMP/corps"
+  si etat.limite "session ouverte juste après la rafale : 201" "$c" [ "$c" = 201 ]
+  [ -z "$j" ] || avec "$j" DELETE "$API_PREFIX/session" >/dev/null
+  j="" u="" i=""
+  disponible etat
 fi
 
 # ============================================================================================
@@ -1195,9 +1280,9 @@ if joue robustesse; then
       if contient "$s" "^($attendu_s)\$"; then ok "$id" "$(sed 's/^resultat //' "$TMP/rafale")"
       else ko "$id" "$(head -c 300 "$TMP/rafale")"; fi
     }
-    printf 'Bearer %s\n' "$TOK" | rafale robustesse.rafale.status '200:400' -n 400 -c 16 -autorisation-stdin
-    printf 'Bearer %s\n' "$TOK" | rafale robustesse.rafale.neuves '200:150' -n 150 -c 16 -neuves -autorisation-stdin
-    rafale robustesse.rafale.sans-session '401:300' -n 300 -c 24 -chemin "$API_PREFIX/status"
+    printf 'Bearer %s\n' "$TOK" | rafale robustesse.rafale.session '200:400' -n 400 -c 16 -chemin "$API_PREFIX/whoami" -autorisation-stdin
+    printf 'Bearer %s\n' "$TOK" | rafale robustesse.rafale.neuves '200:150' -n 150 -c 16 -neuves -chemin "$API_PREFIX/whoami" -autorisation-stdin
+    rafale robustesse.rafale.sans-session '401:300' -n 300 -c 24 -chemin "$API_PREFIX/whoami"
     rafale robustesse.rafale.web '200:200' -n 200 -c 16 -chemin /
     rafale robustesse.rafale.inconnue '404:200' -n 200 -c 16 -chemin "$API_PREFIX/att-inconnue"
     muettes() { # muettes <id> <max_ms> <options>
@@ -1234,8 +1319,8 @@ if joue robustesse; then
     e=$(grep -o 'echecs=[0-9]*' "$TMP/muettes" | cut -d= -f2 || true)
     if [ "${e:-0}" -gt 0 ]; then ok robustesse.relais.plafond.tls "$((RELAIS_PAR_ORIGINE + 16)) poignées de main simultanées : $e refusées, $o abouties (plafond $RELAIS_PAR_ORIGINE par origine) ; $(sed 's/^resultat //' "$TMP/muettes")"
     else ko robustesse.relais.plafond.tls "$((RELAIS_PAR_ORIGINE + 16)) poignées de main simultanées d'une même origine : ${o:-?} abouties, plafond du relais $RELAIS_PAR_ORIGINE ; $(sed 's/^resultat //' "$TMP/muettes")"; fi
-    c=$(avec "$TOK" GET "$API_PREFIX/status")
-    si robustesse.apres-muettes "status 200 juste après $((RELAIS_PAR_ORIGINE + 16)) connexions muettes" "$c" [ "$c" = 200 ]
+    c=$(avec "$TOK" GET "$API_PREFIX/whoami")
+    si robustesse.apres-muettes "whoami 200 juste après $((RELAIS_PAR_ORIGINE + 16)) connexions muettes" "$c" [ "$c" = 200 ]
     # Envoi lent : en-têtes (slowloris), puis corps.
     printf 'POST %s/session HTTP/1.1\r\nHost: %s\r\nX-Att: %s\r\n' "$API_PREFIX" "$MGMT" "$(printf 'a%.0s' $(seq 200))" |
       outil_brut -morceau 1 -pause 500ms -attente 30s
@@ -1256,9 +1341,9 @@ if joue robustesse; then
     si robustesse.file "50 requêtes en file : $n réponses" "$(head -1 "$TMP/brut")" [ "$n" = 50 ]
     # Ligne de requête et en-têtes malformés : 400, jamais de 5xx.
     mal=""
-    for r in 'GET' 'GET /api/v0/status' 'GET /api/v0/status HTTP/9.9' 'GET\t/\tHTTP/1.1' 'GET /api/v0/status HTTP/1.1\r\nHost: a\r\nHost: b' \
-        'GET /api/v0/status HTTP/1.1\r\nHost: a\r\n Repli: x' 'GET /api/v0/status HTTP/1.1\r\nHost: a\r\nX-Att\x01: x' \
-        'GET /api/v0/status HTTP/1.1\r\nHost: a\r\nX-Att: \x00'; do
+    for r in 'GET' 'GET /api/v0/whoami' 'GET /api/v0/whoami HTTP/9.9' 'GET\t/\tHTTP/1.1' 'GET /api/v0/whoami HTTP/1.1\r\nHost: a\r\nHost: b' \
+        'GET /api/v0/whoami HTTP/1.1\r\nHost: a\r\n Repli: x' 'GET /api/v0/whoami HTTP/1.1\r\nHost: a\r\nX-Att\x01: x' \
+        'GET /api/v0/whoami HTTP/1.1\r\nHost: a\r\nX-Att: \x00'; do
       # shellcheck disable=SC2059  # séquences d'échappement voulues dans la requête
       printf "$r"'\r\nConnection: close\r\n\r\n' | outil_brut -attente 15s
       s=$(brut_val statut)
@@ -1415,8 +1500,12 @@ if joue auth; then
   attendu auth.limite.forme "$c" 400 invalid_field   # jugé sur la forme seule, limite atteinte ou non
   if cmp -s "$TMP/429-compte" "$TMP/429-origine"; then ok auth.limite.indistinct "429 identiques, par compte ou par origine"
   else ko auth.limite.indistinct "corps des 429 différents"; fi
-  c=$(avec "$TOK" GET "$API_PREFIX/status")
-  si auth.limite.session-ouverte "origine bloquée : une session déjà ouverte reste servie (status 200)" "$c" [ "$c" = 200 ]
+  c=$(avec "$TOK" GET "$API_PREFIX/whoami")
+  si auth.limite.session-ouverte "origine bloquée : une session déjà ouverte reste servie (whoami 200)" "$c" [ "$c" = 200 ]
+  # Route d'état publique (A38.2) : servie pendant le blocage, sans rien en dire.
+  c=$(requete GET "$API_PREFIX/status")
+  if etat_rendu "$c" && grep -Eq "$MINIMAL" "$TMP/corps"; then ok auth.limite.etat "origine bloquée : état minimal $c, le blocage n'y paraît pas"
+  else ko auth.limite.etat "$c $(head -c 200 "$TMP/corps")"; fi
   # Levée du blocage à l'échéance annoncée.
   echo "   attente de la levée du blocage (Retry-After $ra s)"
   sleep $(( ${ra:-300} + 2 ))
@@ -1519,6 +1608,10 @@ done
 if [ -z "$CIBLE" ]; then r hors.audit.compte "non disponible" "famille auth non jouée"
 elif echo "$A" | grep -a 'event=session.limited' | grep -q "user=$CIBLE"; then r hors.audit.compte réussi "session.limited du compte $CIBLE"
 else r hors.audit.compte échoué "aucun session.limited pour $CIBLE"; fi
+# Route d'état publique : seuls les changements d'état sont journalisés, jamais les requêtes.
+n=$(echo "$A" | grep -ac 'event=status.changed')
+if [ "$n" -ge 1 ] && [ "$n" -le 40 ]; then r hors.etat réussi "$n changement(s) d'état journalisé(s), aucune ligne par requête : $(echo "$A" | grep -a 'event=status.changed' | tail -1 | sed 's/^.*event=/event=/')"
+else r hors.etat échoué "$n lignes status.changed"; fi
 # Plafond du relais par origine (cloison-relayd) : refus comptés par motif, journalisés par lots.
 rj=$(echo "$A" | grep -a 'event=relay.rejected' | grep -o 'per_origin=[0-9]*' | cut -d= -f2 | awk '{ n += $1 } END { print n + 0 }')
 if [ "$ROB" = 1 ]; then
