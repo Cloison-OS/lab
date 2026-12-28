@@ -170,3 +170,7 @@ Après chaque famille, `<famille>.disponible` : `status` rend son état (`200`, 
 La CI lance `shellcheck` sur les scripts (`bin/lab`, `bin/build-image`, `bin/essai-image`, `bin/attaque-api`, `ci/smoke.sh`), `gofmt` et `go vet` sur l'outil `outils/attaque-api`, contrôle la fonction TOTP de `bin/essai-image` (`--totp-rfc6238`), puis `ci/smoke.sh`, qui exerce le banc de bout en bout :
 image FreeBSD officielle (empreinte SHA-512 vérifiée), `lab image`, `create`, `start`, connexion SSH
 (version, nom d'hôte, utilisateur), `stop`, `destroy`. Le test se lance aussi en local depuis la racine.
+
+## Licence
+
+[BSD-2-Clause](LICENSE).
