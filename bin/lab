@@ -132,6 +132,8 @@ cmd_start() {
     net="-netdev user,id=edge,net=10.0.2.0/24$e -device virtio-net-pci,netdev=edge \
     -netdev user,id=mgmt,net=10.0.3.0/24,hostfwd=tcp:127.0.0.1:$p-:22,hostfwd=tcp:127.0.0.1:$h-:443 -device virtio-net-pci,netdev=mgmt"
   fi
+  # Second port série, facultatif (vms/<nom>/serie2) : socket serie2.sock, /dev/cuau1 dans l'invité.
+  local s2=""; [ -f "$d/serie2" ] && s2="-serial unix:'$d/serie2.sock',server=on,wait=off"
   local run=(bash -c); [ -w /dev/kvm ] || run=(sudo -g kvm -u "$USER" bash -c)
   "${run[@]}" "qemu-system-x86_64 \
     -name '$1' -machine q35,accel=kvm -cpu host -smp ${LAB_CPUS:-2} -m ${LAB_MEM:-4096} $u \
@@ -145,6 +147,7 @@ cmd_start() {
     -display none $v \
     -chardev socket,id=ser0,path='$d/serial.sock',server=on,wait=off,logfile='$d/serial.log',logappend=on \
     -serial chardev:ser0 \
+    $s2 \
     -monitor unix:'$d/monitor.sock',server,nowait \
     -pidfile '$d/qemu.pid' -daemonize"
   echo "VM $1 démarrée : lab console $1 | lab ssh $1 (port $p) | HTTPS 127.0.0.1:$h → 443 | journal série $d/serial.log"
