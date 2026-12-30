@@ -23,6 +23,10 @@
 #   json        une règle d'ADR-0041 par cas (clés en double, UTF-8, octet nul, nombres,
 #               extensions, types, prototype, injections, Content-Type, données en trop) ;
 #               bornes de part et d'autre, champ fautif désigné, jamais la valeur
+#   reseau      alias et cases des interfaces (ADR-0037, cloisonos#39), seules écritures de
+#               configuration : If-Match absent ou périmé, membres refusés (injection de règles pf,
+#               boucles, préfixes), lecture seule, essai à blanc, CSRF, écritures simultanées ;
+#               configuration rendue à son état d'origine
 #   web         session par cookie et CSRF (A33) : jeton absent, vide, altéré, d'une autre
 #               session ; Authorization prioritaire ; cookie inconnu ou révoqué ; CORS
 #   robustesse  rafales, connexions neuves, connexions muettes, plafond du relais, envoi lent
@@ -110,12 +114,15 @@ ROUTES=(
   "GET, HEAD|$API_PREFIX/enclaves|oui"
   "GET, HEAD|$API_PREFIX/enclaves/edge|oui"
   "GET, HEAD|$API_PREFIX/interfaces|oui"
-  "GET, HEAD|$API_PREFIX/interfaces/vtnet0|oui"
+  "GET, HEAD, PATCH|$API_PREFIX/interfaces/vtnet0|oui"
+  "GET, HEAD|$API_PREFIX/enclaves/system/aliases|oui"
+  "GET, HEAD, PATCH|$API_PREFIX/enclaves/system/aliases/SYS_PRIVATE_DENY|oui"
+  "GET, HEAD|$API_PREFIX/openapi.json|oui"
   "GET, HEAD|$API_PREFIX/enclaves/automatic|oui"
   "GET, HEAD|$API_PREFIX/enclaves/edge/automatic|oui"
   "GET, HEAD|$API_PREFIX/enclaves/edge/tunnels/att/automatic|oui"
 )
-FAMILLES_TOUTES="tls chemins tailles entetes etat json web robustesse auth"
+FAMILLES_TOUTES="tls chemins tailles entetes etat json reseau web robustesse auth"
 
 # Parcours de la console (cloisonos#17, cloisonos#23) : mêmes invites que bin/essai-image.
 PC_COMPTE=cloisonos
@@ -679,7 +686,7 @@ if joue chemins; then
       elif [ "$m" != HEAD ] && ! probleme method_not_allowed; then mal="$mal $m:corps"; fi
     done
     id=chemins.methodes.$(printf '%s' "${chemin#"$API_PREFIX"/}" | tr '/' '.')
-    si "$id" "405, Allow « $admises », method_not_allowed (9 méthodes)" "$mal" [ -z "$mal" ]
+    si "$id" "405, Allow « $admises », method_not_allowed (autres méthodes)" "$mal" [ -z "$mal" ]
   done
   mal=""
   for m in POST PUT DELETE PATCH TRACE; do
@@ -1195,6 +1202,129 @@ if joue json; then
 fi
 
 # ============================================================================================
+# Famille reseau : alias et cases des interfaces (ADR-0037, cloisonos#39)
+# ============================================================================================
+if joue reseau; then
+  step "Famille reseau : alias et cases des interfaces, seules écritures de configuration"
+  AL=$API_PREFIX/enclaves/system/aliases/SYS_PRIVATE_DENY IF0=$API_PREFIX/interfaces/vtnet0
+  ouvrir_session; c=$SESS_C; TOKR=$(jeton_de); : > "$TMP/corps"; SECRETS+=("$TOKR")
+  [ "$c" = 201 ] || ko reseau.session "$c"
+  # modifie <chemin> <ETag ou -> <corps> [options curl] : PATCH authentifié ; code HTTP
+  modifie() {
+    local p=$1 t=$2 b=$3 h=(); shift 3
+    [ "$t" = - ] || h=(-H "If-Match: $t")
+    avec "$TOKR" PATCH "$p" -H "$JSON" "${h[@]}" --data-binary "$b" "$@"
+  }
+  entete_faible() { printf 'W/%s' "$(etag_de "$1")"; }
+  etag_de() { avec "$TOKR" GET "$1" >/dev/null; entete etag; }
+  membres() { printf '{"spec":{"members":[%s]}}' "$1"; }
+  BON=$(membres '"10.0.0.0/8"')
+  # Lecture : modifiables depuis system seulement ; une autre Enclave les voit en lecture seule.
+  compte() { { grep -o -- "$1" "$TMP/corps" || true; } | wc -l; }
+  c=$(avec "$TOKR" GET "$API_PREFIX/enclaves/system/aliases"); n=$(compte '"shared":') m=$(compte '"read_only":false')
+  if [ "$c" = 200 ] && [ "$m" -gt 0 ] && [ "$m" -lt "$n" ]; then ok reseau.liste.system "200, $n alias, dont $m modifiables"; else ko reseau.liste.system "$c, $n alias, $m modifiables"; fi
+  c=$(avec "$TOKR" GET "$API_PREFIX/enclaves/edge/aliases"); n=$(compte '"shared":true') m=$(compte '"read_only":false') p=$(compte '"shared":false')
+  if [ "$c" = 200 ] && [ "$n" -gt 0 ] && [ "$m$p" = 00 ]; then ok reseau.liste.edge "200, $n alias partagés, tous en lecture seule"
+  else ko reseau.liste.edge "$c, $n alias partagés, $m modifiables, $p non partagés"; fi
+  ETA=$(etag_de "$AL"); ETI=$(etag_de "$IF0")
+  si reseau.etag "ETag sur l'alias et sur l'interface" "« $ETA », « $ETI »" contient "$ETA $ETI" '^"[0-9a-f]{32}" "[0-9a-f]{32}"$'
+  design_r() { local c; c=$(avec "$TOKR" GET "$API_PREFIX/$2"); attendu "reseau.designation.$1" "$c" "$3" "$4"; }
+  design_r alias-inconnu enclaves/system/aliases/SYS_ATT_INCONNU 404 not_found
+  design_r alias-minuscules enclaves/system/aliases/Sys_Private_Deny 400 invalid_reference
+  design_r alias-point enclaves/system/aliases/SYS.X 400 invalid_reference
+  design_r alias-long "enclaves/system/aliases/$(printf 'Z%.0s' $(seq 32))" 400 invalid_reference
+  design_r alias-injection "enclaves/system/aliases/SYS%3E%20pass%20all" 400 invalid_reference
+  design_r alias-traversee "enclaves/system/aliases/..%2f..%2f..%2fnetwork.json" 400 invalid_reference
+  design_r alias-uuid enclaves/system/aliases/019b59e8-2c41-7e82-8a19-3c7b5d0f2a41 404 not_found
+  design_r interface-inconnue interfaces/att0 404 not_found
+  design_r interface-injection "interfaces/vtnet0%20%7D" 400 invalid_reference
+  # Droits et préconditions. Sans session : 401 avant tout examen du corps.
+  for ch in "alias $AL" "interface $IF0"; do
+    read -r id p <<< "$ch"
+    c=$(requete PATCH "$p" -H "$JSON" -H 'If-Match: *' --data-binary '{"a":'); attendu "reseau.$id.sans-session" "$c" 401 unauthenticated
+    b=$BON; [ "$id" = interface ] && b='{"spec":{"block_public_networks_extended":true}}'
+    c=$(modifie "$p" - "$b"); attendu "reseau.$id.sans-if-match" "$c" 428 precondition_required
+    c=$(modifie "$p" '"00000000000000000000000000000000"' "$b"); attendu "reseau.$id.etag-faux" "$c" 412 precondition_failed
+    c=$(modifie "$p" "$(entete_faible "$p")" "$b"); attendu "reseau.$id.etag-faible" "$c" 412 precondition_failed
+    c=$(modifie "$p?dry_run=oui" '*' "$b"); attendu "reseau.$id.essai-invalide" "$c" 400 invalid_parameter
+    c=$(modifie "$p?dry_run=true&dry_run=false" '*' "$b"); attendu "reseau.$id.essai-double" "$c" 400 invalid_parameter
+    c=$(modifie "$p" '*' '{"spec":null}'); attendu "reseau.$id.spec-nul" "$c" 400 invalid_field
+    c=$(modifie "$p" '*' '{"spec":{},"spec":{}}'); attendu "reseau.$id.cle-double" "$c" 400 invalid_body
+    c=$(modifie "$p" '*' '{"spec":{"att":true}}'); attendu "reseau.$id.champ-inconnu" "$c" 400 invalid_body
+    c=$(modifie "$p" '*' '{"name":"att","spec":{}}'); attendu "reseau.$id.champ-non-modifiable" "$c" 400 invalid_body
+    c=$(printf 'Authorization: Bearer %s\n' "$TOKR" | requete PATCH "$p" -H @- -H 'Content-Type: text/plain' -H 'If-Match: *' --data-binary "$b"); attendu "reseau.$id.type" "$c" 415 unsupported_media_type
+    c=$(zeros $((T_OBJET + 1)) > "$TMP/gros"; modifie "$p" '*' "@$TMP/gros"); attendu "reseau.$id.64k" "$c" 413 payload_too_large
+  done
+  # Objets que l'API ne modifie pas.
+  c=$(modifie "$API_PREFIX/enclaves/system/aliases/NET_PUBLIC" '*' "$BON"); attendu reseau.lecture-seule.calcule "$c" 403 read_only
+  c=$(modifie "$API_PREFIX/enclaves/system/aliases/RFC_1918" '*' "$BON"); attendu reseau.lecture-seule.rfc "$c" 403 read_only
+  c=$(modifie "$API_PREFIX/enclaves/edge/aliases/SYS_PRIVATE_DENY" '*' "$BON"); attendu reseau.lecture-seule.autre-enclave "$c" 403 read_only
+  c=$(modifie "$API_PREFIX/interfaces/epair0b" '*' '{"spec":{"block_bogon_networks":false}}')
+  if [ "$UNE_IF" = 1 ] && [ "$c" = 404 ]; then nd reseau.lecture-seule.lien "aucun lien entre Enclaves"; else attendu reseau.lecture-seule.lien "$c" 403 read_only; fi
+  # Membres refusés : rien n'atteint pf, et la valeur reçue n'est jamais rendue.
+  membre_cas() { # membre_cas <id> <liste JSON> [rang fautif]
+    local c; c=$(modifie "$AL" '*' "$(membres "$2")")
+    if [ "$c" = 400 ] && { probleme invalid_field || probleme invalid_body; } && ! grep -q 'att-valeur' "$TMP/corps" &&
+        { [ -z "${3:-}" ] || grep -q "\"pointer\":\"#/spec/members/$3\"" "$TMP/corps"; }; then ok "reseau.membre.$1" "400 $(code_probleme)${3:+, rang $3 désigné}"
+    else ko "reseau.membre.$1" "$c $(head -c 200 "$TMP/corps")"; fi
+  }
+  membre_cas injection-regle '"10.0.0.0/8 }\npass quick all # att-valeur"' 0
+  membre_cas injection-table '"10.0.0.0/8","> persist file \"/etc/att-valeur\""' 1
+  membre_cas negation '"!10.0.0.0/8"' 0
+  membre_cas nom-dns '"att-valeur.example"' 0
+  membre_cas interface '"vtnet0:network"' 0
+  membre_cas hors-reseau '"10.0.0.1/8"' 0
+  membre_cas prefixe-33 '"10.0.0.0/33"' 0
+  membre_cas zero-tete '"010.0.0.0/8"' 0
+  membre_cas ipv4-dans-ipv6 '"::ffff:10.0.0.0/104"' 0
+  membre_cas zone '"fe80::%vtnet0/64"' 0
+  membre_cas tout-ipv4 '"0.0.0.0/0"' 0
+  membre_cas tout-ipv6 '"::/0"' 0
+  membre_cas double '"10.0.0.0/8","10.0.0.0/8"' 0
+  membre_cas alias-inconnu '"SYS_ATT_INCONNU"' 0
+  membre_cas boucle '"SYS_PRIVATE_DENY"'
+  membre_cas nombre '10'
+  membre_cas trop "$(for i in $(seq 0 1000); do printf '"198.18.%d.%d/32",' $((i / 256)) $((i % 256)); done | sed 's/,$//')"
+  c=$(modifie "$AL" '*' '{"spec":{"members":["10.0.0.0/8"]},"reset":true}'); attendu reseau.alias.spec-et-reset "$c" 400 invalid_field
+  c=$(modifie "$AL" '*' '{}'); attendu reseau.alias.vide "$c" 400 invalid_field
+  c=$(modifie "$IF0" '*' '{"spec":{}}'); attendu reseau.interface.vide "$c" 400 invalid_field
+  c=$(modifie "$IF0" '*' '{"spec":{"block_bogon_networks":"false"}}'); attendu reseau.interface.chaine "$c" 400 invalid_field
+  si reseau.refus.sans-effet "alias et interface inchangés après tous les refus" "ETag changé" [ "$(etag_de "$AL") $(etag_de "$IF0")" = "$ETA $ETI" ]
+  # Session par cookie : une écriture exige le jeton anti-CSRF.
+  ouvrir_session cookie -c "$TMP/jar-r" -H "Origin: https://$MGMT"; CSRFR=$(sed -n 's/.*"csrf_token":"\([^"]*\)".*/\1/p' "$TMP/corps"); SECRETS+=("$CSRFR"); : > "$TMP/corps"
+  c=$(requete PATCH "$AL" -b "$TMP/jar-r" -H "$JSON" -H 'If-Match: *' --data-binary "$BON"); attendu reseau.csrf.absent "$c" 403 csrf_failed
+  c=$(printf '%s: %s\n' "$H_CSRF" "$CSRFR" | requete PATCH "$AL?dry_run=true" -b "$TMP/jar-r" -H @- -H "$JSON" -H "If-Match: $ETA" --data-binary "$BON"); attendu reseau.csrf.temoin "$c" 200
+  printf '%s: %s\n' "$H_CSRF" "$CSRFR" | requete DELETE "$API_PREFIX/session" -b "$TMP/jar-r" -H @- >/dev/null; CSRFR=""; shred -u "$TMP/jar-r"
+  # Essai à blanc : répond comme une écriture, n'écrit rien.
+  c=$(modifie "$AL?dry_run=true" "$ETA" "$BON"); te=$(entete etag)
+  si reseau.essai "dry_run : 200, ETag de l'objet essayé, rien d'écrit" "$c, « $te »" [ "$c:$([ "$te" != "$ETA" ] && echo autre):$(etag_de "$AL")" = "200:autre:$ETA" ]
+  # Écritures simultanées sur la même lecture : une seule passe, les autres sont refusées.
+  pids=()
+  for i in $(seq 8); do
+    printf 'Authorization: Bearer %s\n' "$TOKR" | curl -sS --max-time 30 --tlsv1.3 --cacert "$RACINE" --connect-to "$MGMT:443:127.0.0.1:$HP" -X PATCH -H @- \
+      -H "$JSON" -H "If-Match: $ETA" --data-binary "$(membres "\"198.18.$i.0/24\"")" -o /dev/null -w '%{http_code}' "https://$MGMT$AL" > "$TMP/simu.$i" 2>/dev/null & pids+=($!)
+  done
+  wait "${pids[@]}" || true
+  s=$(for i in $(seq 8); do cat "$TMP/simu.$i"; echo; done | sort | uniq -c | xargs)
+  g=$({ grep -lx 200 "$TMP"/simu.* || true; } | sed 's/.*\.//' | xargs)
+  avec "$TOKR" GET "$AL" >/dev/null; v=$({ grep -o '"198\.18\.[0-9]*\.0/24"' "$TMP/corps" || true; } | tr -d '"' | xargs)
+  if [ "$s" = "1 200 7 412" ] && [ "$v" = "198.18.$g.0/24" ]; then ok reseau.simultanees "8 écritures avec le même ETag : une admise, 7 refusées (412) ; membres de l'admise, seuls"
+  else ko reseau.simultanees "statuts « $s », admise « $g », membres « $v »"; fi
+  c=$(modifie "$AL" "$ETA" "$BON"); attendu reseau.etag-perime "$c" 412 precondition_failed
+  a=$(avec "$TOKR" GET "$AL" >/dev/null; sed -n 's/.*"application":{"state":"\([a-z]*\)".*/\1/p' "$TMP/corps")
+  if [ "$UNE_IF" = 1 ] && [ -z "$a" ]; then nd reseau.application "edge sans interface"; else eq reseau.application "$a" applied; fi
+  # Retour à l'état d'origine : même ETag qu'au départ.
+  c=$(modifie "$AL" "$(etag_de "$AL")" '{"reset":true}'); si reseau.alias.retour "reset : 200, ETag de départ" "$c, « $(entete etag) »" [ "$c:$(entete etag)" = "200:$ETA" ]
+  c=$(modifie "$IF0" "$ETI" '{"spec":{"block_public_networks_extended":true}}'); t=$(entete etag)
+  c2=$(modifie "$IF0" "$t" '{"spec":{"block_public_networks_extended":false}}')
+  si reseau.interface.retour "case cochée puis décochée : 200, 200, ETag de départ" "$c, $c2" [ "$c:$c2:$(etag_de "$IF0")" = "200:200:$ETI" ]
+  # Désignation forgée, portée à l'audit : fin de ligne échappée (jugé hors ligne, hors.journal.injection).
+  c=$(modifie "$API_PREFIX/enclaves/system/aliases/att-journal%0Aevent=session.opened%20user=att-forge" '*' "$BON"); attendu reseau.audit.injection "$c" 400 invalid_reference
+  avec "$TOKR" DELETE "$API_PREFIX/session" >/dev/null; TOKR=""
+  disponible reseau
+fi
+
+# ============================================================================================
 # Famille web : session par cookie, CSRF (A33)
 # ============================================================================================
 if joue web; then
@@ -1578,6 +1708,7 @@ if joue json; then
     EXIGES="$EXIGES request.refused.*cause=$k"
   done
 fi
+joue reseau && EXIGES="$EXIGES network.alias.changed network.alias.refused network.interface.changed network.interface.refused"
 ROB=0; joue robustesse && ROB=1
 joue auth && EXIGES="$EXIGES session.refused session.limited session.limited.*key=user session.limited.*key=origin"
 {
