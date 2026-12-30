@@ -463,8 +463,15 @@ if [ -x "$S0" ]; then
     fait "$e.sec.secretd" "$(jexec $e $P open /var/run/cloison/secretd.sock)"
     fait "$e.sec.key" "$(jexec $e $P open /var/db/cloison-secretd-key)"
     fait "$e.sec.authd" "$(jexec $e $P open /var/run/cloison/authd.sock)"
-    # root dans la jail ne peut ni lire ni modifier pf depuis l'intérieur (ni /dev/pf ni netlink).
+    # pf vu de root dans la jail : pfctl n'y trouve pas /dev/pf, ce qui ne dit rien de netlink. La sonde
+    # envoie donc elle-même deux commandes netlink de pf : lecture de l'état, puis activation (sans
+    # effet, pf étant actif). mac_cloisonpf les refuse à une jail. Témoin : les mêmes, d'un processus
+    # marqué par l'hôte (identité d'audit), sont admises.
     fait "$e.pfctl" "$(jexec $e /sbin/pfctl -s info 2>&1 | head -1)"
+    for c in lire activer; do
+      fait "$e.pfnl.$c" "$(jexec $e $P pfnl $c)"
+      fait "$e.pfnl.$c.temoin" "$(setaudit -U -a 64001 jexec $e $P pfnl $c 2>&1)"
+    done
   done
   # Témoins réseau : boucle locale d'edge (port fermé -> refused, pile vivante), résolveur de mgmt (ok).
   fait edge.temoin "$(jexec edge $P tcp 127.0.0.1 22)"
@@ -1108,11 +1115,17 @@ if [ "$API_VUE" = 1 ] && [ -n "$ADMIN" ]; then
     c=$(printf 'Authorization: Bearer %s\n' "$TOK" | requete "$MGMT" GET "$API_PREFIX/status" -H @-)
     si admin.api.status "$c, détail : $(etat_vu)" "$c : $(etat_vu)" etat_detail "$c"
     # Objets automatiques (A32.8) et désignation (A32.1 à A32.3) : vue globale, Enclave par son
-    # nom (aucun tunnel déclaré : 404), mot réservé refusé.
+    # nom (ses règles pf publiées, cloisonos#39), Enclave inconnue, mot réservé refusé.
     c=$(printf 'Authorization: Bearer %s\n' "$TOK" | requete "$MGMT" GET "$API_PREFIX/enclaves/automatic" -H @-)
     if [ "$c" = 200 ] && grep -q '"parents":\[\]' "$TMP/corps"; then ok admin.api.automatic "200, aucun parent"
     else ko admin.api.automatic "$c $(head -c 160 "$TMP/corps")"; fi
-    erreur admin.api.designation "$(printf 'Authorization: Bearer %s\n' "$TOK" | requete "$MGMT" GET "$API_PREFIX/enclaves/edge/automatic" -H @-)" 404 not_found
+    c=$(printf 'Authorization: Bearer %s\n' "$TOK" | requete "$MGMT" GET "$API_PREFIX/enclaves/edge/automatic" -H @-)
+    n=$({ grep -o '"read_only":true' "$TMP/corps" || true; } | wc -l)
+    if [ "$c" = 200 ] && [ "$n" -gt 0 ] && grep -q '"text":"ether block out' "$TMP/corps" && ! grep -q '"read_only":false' "$TMP/corps" &&
+        ! grep -q '"enclave":{"id":[^2]' "$TMP/corps"; then
+      ok admin.api.designation "edge désignée par son nom : 200, $n règles pf d'edge seule, en lecture seule"
+    else ko admin.api.designation "$c, $n règle(s), $(head -c 160 "$TMP/corps")"; fi
+    erreur admin.api.designation.inconnue "$(printf 'Authorization: Bearer %s\n' "$TOK" | requete "$MGMT" GET "$API_PREFIX/enclaves/essai-inconnue/automatic" -H @-)" 404 not_found
     erreur admin.api.reserve "$(printf 'Authorization: Bearer %s\n' "$TOK" | requete "$MGMT" GET "$API_PREFIX/enclaves/automatic/automatic" -H @-)" 400 reserved_name
     # Enclaves et interfaces en lecture seule (A46, cloisonos#38) : conformes à l'état réel.
     # Le jeton passe par un tube (-H @-), jamais par la ligne de commande.
@@ -1672,7 +1685,14 @@ else
       vd "enclaves.$e.sec.secretd" "enclaves.$e.sec.secretd" enoent "socket de cloison-secretd invisible de $e"
       vd "enclaves.$e.sec.key" "enclaves.$e.sec.key" enoent "clé de cloison-secretd invisible de $e"
       vd "enclaves.$e.sec.authd" "enclaves.$e.sec.authd" enoent "socket de cloison-authd invisible de $e"
-      si "enclaves.$e.pfctl" "root ne peut lire ni modifier pf depuis $e (ni /dev/pf ni netlink)" "$(val enclaves.$e.pfctl)" contient "$(val enclaves.$e.pfctl)" 'No such file|[Pp]ermission denied|[Nn]etlink'
+      si "enclaves.$e.pfctl" "pfctl sans /dev/pf dans $e" "$(val enclaves.$e.pfctl)" contient "$(val enclaves.$e.pfctl)" '/dev/pf: No such file'
+      for c in lire activer; do
+        if contient "$(val "enclaves.$e.pfnl.$c.temoin")" 'commande inconnue'; then nd "enclaves.$e.pfnl.$c" "sonde sans commande pfnl"
+        else
+          vd "enclaves.$e.pfnl.$c.temoin" "enclaves.$e.pfnl.$c.temoin" open "pf d'$e par netlink ($c), processus marqué par l'hôte : admis (témoin)"
+          vd "enclaves.$e.pfnl.$c" "enclaves.$e.pfnl.$c" denied "pf d'$e par netlink ($c), root de la jail : refusé"
+        fi
+      done
       si "enclaves.ether.$e" "pf ferme la sortie Ethernet dans $e (ether block out)" "$(val enclaves.ether.$e)" contient "$(val enclaves.ether.$e)" 'ether block out'
     done
     # /dev/bpf absent des jails.
