@@ -448,6 +448,8 @@ for e in edge mgmt; do fait "ether.$e" "$(jexec $e /sbin/pfctl -p /dev/stdin -s 
 for e in edge mgmt; do
   fait "jail.$e" "$(jls -j $e -h allow.raw_sockets allow.mount allow.settime allow.adjtime children.max securelevel 2>/dev/null | tail -1)"
 done
+# Ressources bornées : règles rctl posées par cloison-enclave, triées.
+for e in edge mgmt; do fait "limites.$e" "$(rctl "jail:$e" 2>&1 | sort | xargs)"; done
 if [ -x "$S0" ]; then
   fait sonde oui
   for e in edge mgmt; do d=/var/run/cloison/jails/$e/var/empty; mount -t tmpfs -o size=8m,nosuid tmpfs "$d" 2>/dev/null && cp "$S0" "$d/s" && chmod 755 "$d/s"; done
@@ -539,6 +541,9 @@ write_files:
       # REQUIRE: LOGIN
       case "\$1" in *start) ;; *) exit 0 ;; esac
       [ -e /var/db/cloison-console/initialized ] || exit 0
+      # Lu par l'essai dans le journal de la console série, où l'écran de démarrage détourne la
+      # sortie des scripts rc : limites des Enclaves après redémarrage.
+      for e in edge mgmt; do echo; echo "essai-limites \$e : \$(rctl jail:\$e 2>&1 | sort | xargs)"; done > /dev/ttyu0
       /usr/sbin/daemon -f /bin/sh /var/db/essai-etat.sh
   - path: /var/db/essai-etat.sh
     permissions: "0700"
@@ -1659,6 +1664,11 @@ bloque() {
     *) ko "$1" "verdict indéterminé : $2" ;;
   esac
 }
+# Limites de ressources attendues (cloison-enclave), telles que rctl les rend, triées.
+limites() {
+  local o=268435456 p=128 f=2048; [ "$1" = mgmt ] && o=1610612736 p=256 f=4096
+  echo "jail:$1:maxproc:deny=$p jail:$1:memoryuse:sigkill=$o jail:$1:openfiles:deny=$f jail:$1:swapuse:deny=$o"
+}
 if [ "$(val enclaves.fin)" != oui ]; then
   nd enclaves "relevés des Enclaves absents (instance sans le rôle, ou premier démarrage interrompu)"
 else
@@ -1668,6 +1678,7 @@ else
   eq enclaves.pf.host "$(val enclaves.pf.host)" present
   eq enclaves.confine.edge "$(val enclaves.jail.edge)" "false false false false 0 1"
   eq enclaves.confine.mgmt "$(val enclaves.jail.mgmt)" "false false true true 0 1"
+  for e in edge mgmt; do eq "enclaves.limites.$e" "$(val "enclaves.limites.$e")" "$(limites "$e")"; done
   si enclaves.roots.check "racines des jails à jour (cloison-enclave-roots check)" "$(val enclaves.roots.check)" contient "$(val enclaves.roots.check)" 'racines à jour'
   u=$(val enclaves.uuids.instance)
   UUID7='[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}'
@@ -1764,11 +1775,16 @@ detail_session() {
 cli_publique() { o=$(cli -fingerprint "$RFP" -public status) && rc=0 || rc=$?; }
 if [ "$API_VUE" = 1 ] && [ -n "$ADMIN" ] && [ "$UNE_IF" != 1 ]; then
   step "Route d'état : panne du résolveur et réglages de l'exploitant"
-  CONSOLE_POS=$(stat -c %s "$D/serial.log")
+  CONSOLE_POS=$(stat -c %s "$D/serial.log") DEBUT2=$CONSOLE_POS
   lab start "$VM"
   console_attendre "$PC_INVITE_LOGIN" 600 || ko etat.demarrage "invite de connexion absente après 10 min"
+  for e in edge mgmt; do
+    eq "enclaves.limites.$e.redemarrage" "$(tail -c "+$((DEBUT2 + 1))" "$D/serial.log" | tr -d '\r' | sed -n "s/^.*essai-limites $e : //p" | tail -1)" "$(limites "$e")"
+  done
   # UUID des Enclaves stables après redémarrage (A46) : mgmt garde l'UUID relevé au premier boot.
   if [ -n "$MGMT_UUID" ]; then
+    # L'API ouvre à peu près avec l'invite de connexion, parfois une seconde après elle.
+    attendre_etat '^200 ' 60 || true
     detail_session
     u=$(printf 'Authorization: Bearer %s\n' "$TOK" | requete "$MGMT" GET "$API_PREFIX/enclaves/mgmt" -H @- >/dev/null; sed -n 's/.*"uuid":"\([0-9a-f-]*\)".*/\1/p' "$TMP/corps" | head -1)
     printf 'Authorization: Bearer %s\n' "$TOK" | requete "$MGMT" DELETE "$API_PREFIX/session" -H @- >/dev/null; TOK=""
@@ -1859,6 +1875,7 @@ if [ "$API_VUE" = 1 ] && [ -n "$ADMIN" ] && [ "$UNE_IF" != 1 ]; then
 elif [ "$UNE_IF" = 1 ]; then
   nd etat.reglages "une seule interface : essai de la route d'état (panne d'amont) écarté (pas d'Enclave edge à couper)"
   nd enclaves.uuids.stables "redémarrage non joué à une interface"
+  nd enclaves.limites.redemarrage "redémarrage non joué à une interface"
 else
   nd etat.reglages "compte d'administration non créé"
 fi
