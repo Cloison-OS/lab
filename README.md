@@ -160,14 +160,16 @@ faits relevés par l'instance (comme `cloison-secretd`) :
   avec le démon de temps, un service peut poser un lien, mais l'hôte ne le suit pas (`nosymfollow`,
   témoin : il suit un fichier ordinaire) et `mknod` y est refusé ; la lecture de ce socket par l'API
   est bornée (1 s, 1 Mio). Confinement mesuré (`securelevel` 1, montage interdit, pas de jail
-  fille) ; le réglage de l'heure est permis à `mgmt`, interdit à `edge` — le risque accepté de
+  fille) ; **ressources bornées** : plafonds `rctl` exacts de chaque Enclave, au premier démarrage et
+  après un redémarrage ; le réglage de l'heure est permis à `mgmt`, interdit à `edge` — le risque accepté de
   l'ADR-0030 (privilège relevé ; non exercé). Aucun outil d'attaque ne reste dans l'image.
 
 **Une seule interface (`--une-interface`).** Sous-ensemble joué : démarrage, Enclaves (`vtnet0`
 rattachée à `mgmt`, `edge` sans interface), API et interface web par le relais, parcours de la
 console, examen hors ligne, lecture `/enclaves` et `/interfaces`, et attaques des jails. **Écarté** :
 l'étape 8 (panne d'amont et réglages de l'état), faute d'Enclave `edge` à couper sans fermer aussi
-l'administration — donc aussi la stabilité des UUID après redémarrage, qui s'appuie sur ce redémarrage.
+l'administration — donc aussi la stabilité des UUID et les plafonds de ressources après redémarrage, qui
+s'appuient sur ce redémarrage.
 
 - **Secrets du compte initial et du compte d'administration** (phrases de passe, graines TOTP, codes de secours ; jetons de session) : relevés **en mémoire seulement**, jamais écrits sur disque, dans le journal ni dans le rapport (saisies notées « (secret) »). La console série conservée dans le rapport en est expurgée : toute ligne qui en contient un, et le QR code (il encode la graine), sont remplacés par une note ; le fichier intermédiaire (umask 077) et la console de QEMU (`vms/essai/serial.log`) sont effacés par `shred`. Avec `--garder-vm`, cette dernière reste en place, secrets compris (avertissement en fin d'essai). La graine passe en argument d'`openssl` le temps du calcul d'un code (instance jetable). Les réponses de l'API (corps, en-têtes, cookie de l'interface web) passent par des temporaires de l'essai, en umask 077, effacés par `shred` ; les jetons ne sont envoyés que par un tube (`curl -H @-`).
 - **Pourquoi l'examen hors ligne** plutôt qu'un rapport écrit par l'instance (`runcmd`) : l'instance ne se juge pas elle-même (seule exception, les faits bruts sur `cloison-secretd`, qu'aucun accès extérieur ne montre), rien n'est ajouté à l'image essayée, le contrôle vaut aussi pour Locked (sans `runcmd`), et il couvre ce qui ne se voit pas d'un shell restreint (fichiers à un uid sans compte, GUID du pool, export d'origine).
