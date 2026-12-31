@@ -114,7 +114,7 @@ ROUTES=(
   "GET, HEAD|$API_PREFIX/enclaves|oui"
   "GET, HEAD|$API_PREFIX/enclaves/edge|oui"
   "GET, HEAD|$API_PREFIX/interfaces|oui"
-  "GET, HEAD, PATCH|$API_PREFIX/interfaces/vtnet0|oui"
+  "GET, HEAD, PATCH, PUT|$API_PREFIX/interfaces/vtnet0|oui"
   "GET, HEAD|$API_PREFIX/enclaves/system/aliases|oui"
   "GET, HEAD, PATCH|$API_PREFIX/enclaves/system/aliases/SYS_PRIVATE_DENY|oui"
   "GET, HEAD|$API_PREFIX/openapi.json|oui"
