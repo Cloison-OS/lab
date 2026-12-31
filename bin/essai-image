@@ -476,7 +476,7 @@ if [ -x "$S0" ]; then
   # Témoins réseau : boucle locale d'edge (port fermé -> refused, pile vivante), résolveur de mgmt (ok).
   fait edge.temoin "$(jexec edge $P tcp 127.0.0.1 22)"
   fait mgmt.temoin "$(jexec mgmt $P tcp 127.0.0.1 53)"
-  # Création d'un socket brut : permise à root (sans effet, l'envoi reste filtré par pf), refusée
+  # Création d'un socket brut : refusée à root (mac_cloisonpf), refusée
   # aux comptes de service.
   fait raw.edge.root "$(jexec edge $P rawopen)"
   fait raw.mgmt.root "$(jexec mgmt $P rawopen)"
@@ -552,8 +552,8 @@ write_files:
       wan=\$(jexec edge /sbin/ifconfig -l 2>/dev/null | tr ' ' '\n' | grep -vE '^(lo|epair)' | head -1)
       [ -n "\$wan" ] || exit 0
       gw4=\$(jexec edge /sbin/route -n get default 2>/dev/null | awk '/gateway:/ { print \$2 }')
-      couper() { jexec edge /sbin/route -q delete default 2>/dev/null; }
-      retablir() { [ -n "\$gw4" ] && jexec edge /sbin/route -q add default "\$gw4" 2>/dev/null; }
+      couper() { setaudit -U -a 64001 jexec edge /sbin/route -q delete default 2>/dev/null; }
+      retablir() { [ -n "\$gw4" ] && setaudit -U -a 64001 jexec edge /sbin/route -q add default "\$gw4" 2>/dev/null; }
       # Redémarrage du résolveur et du démon de temps : vide le cache et force une re-résolution,
       # pour que la panne d'amont se voie sans attendre l'expiration du nom sondé.
       couper
@@ -1700,12 +1700,12 @@ else
     vd enclaves.bpf.edge enclaves.bpf.edge enoent "/dev/bpf absent d'edge"
     # Socket brut : créable par root (sans portée : l'envoi reste filtré par pf, voir enclaves.*.spoof),
     # refusé aux comptes de service (allow.noraw_sockets).
-    vd enclaves.raw.edge.root enclaves.raw.edge.root open "socket brut créable par root dans edge (envoi filtré par pf)"
-    vd enclaves.raw.mgmt.root enclaves.raw.mgmt.root open "socket brut créable par root dans mgmt (envoi filtré par pf)"
+    vd enclaves.raw.edge.root enclaves.raw.edge.root denied "socket brut refusé à root dans edge (mac_cloisonpf)"
+    vd enclaves.raw.mgmt.root enclaves.raw.mgmt.root denied "socket brut refusé à root dans mgmt (mac_cloisonpf)"
     vd enclaves.raw.unbound enclaves.raw.mgmt.unbound denied "socket brut refusé à unbound"
     vd enclaves.raw.ntpd enclaves.raw.mgmt.ntpd denied "socket brut refusé à ntpd"
     # Témoins réseau : edge atteint sa boucle locale (refus, port fermé) ; mgmt atteint son résolveur.
-    si enclaves.temoin.edge "boucle locale d'edge atteinte (sonde et pile fonctionnelles)" "$(val enclaves.edge.temoin)" contient "$(verdict "$(val enclaves.edge.temoin)")" '^refused$'
+    si enclaves.temoin.edge "boucle locale d'edge fermée par pf" "$(val enclaves.edge.temoin)" contient "$(verdict "$(val enclaves.edge.temoin)")" '^denied$'
     si enclaves.temoin.mgmt "résolveur local de mgmt atteint (flux permis : témoin positif)" "$(val enclaves.mgmt.temoin)" contient "$(verdict "$(val enclaves.mgmt.temoin)")" '^ok$'
     # Sorties interdites, root dans edge puis mgmt (direct, lien v4 et v6, WAN TCP et UDP, usurpation).
     bloque enclaves.edge.mgmt.direct "$(val enclaves.edge.mgmt.direct)"
