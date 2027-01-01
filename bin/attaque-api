@@ -23,8 +23,8 @@
 #   json        une règle d'ADR-0041 par cas (clés en double, UTF-8, octet nul, nombres,
 #               extensions, types, prototype, injections, Content-Type, données en trop) ;
 #               bornes de part et d'autre, champ fautif désigné, jamais la valeur
-#   reseau      alias et cases des interfaces (ADR-0037, cloisonos#39), seules écritures de
-#               configuration : If-Match absent ou périmé, membres refusés (injection de règles pf,
+#   reseau      alias et cases des interfaces (ADR-0037, cloisonos#39), Perimeters (ADR-0005) :
+#               If-Match absent ou périmé, membres et champs refusés (injection de règles pf,
 #               boucles, préfixes), lecture seule, essai à blanc, CSRF, écritures simultanées ;
 #               configuration rendue à son état d'origine
 #   web         session par cookie et CSRF (A33) : jeton absent, vide, altéré, d'une autre
@@ -117,6 +117,9 @@ ROUTES=(
   "GET, HEAD, PATCH, PUT|$API_PREFIX/interfaces/vtnet0|oui"
   "GET, HEAD|$API_PREFIX/enclaves/system/aliases|oui"
   "GET, HEAD, PATCH|$API_PREFIX/enclaves/system/aliases/SYS_PRIVATE_DENY|oui"
+  "GET, HEAD, POST|$API_PREFIX/enclaves/edge/perimeters|oui"
+  "DELETE, GET, HEAD, PATCH, PUT|$API_PREFIX/enclaves/edge/perimeters/default|oui"
+  "GET, HEAD|$API_PREFIX/enclaves/edge/perimeters/default/automatic|oui"
   "GET, HEAD|$API_PREFIX/openapi.json|oui"
   "GET, HEAD|$API_PREFIX/enclaves/automatic|oui"
   "GET, HEAD|$API_PREFIX/enclaves/edge/automatic|oui"
@@ -1205,7 +1208,7 @@ fi
 # Famille reseau : alias et cases des interfaces (ADR-0037, cloisonos#39)
 # ============================================================================================
 if joue reseau; then
-  step "Famille reseau : alias et cases des interfaces, seules écritures de configuration"
+  step "Famille reseau : alias, cases des interfaces et Perimeters"
   AL=$API_PREFIX/enclaves/system/aliases/SYS_PRIVATE_DENY IF0=$API_PREFIX/interfaces/vtnet0
   ouvrir_session; c=$SESS_C; TOKR=$(jeton_de); : > "$TMP/corps"; SECRETS+=("$TOKR")
   [ "$c" = 201 ] || ko reseau.session "$c"
@@ -1290,10 +1293,47 @@ if joue reseau; then
   c=$(modifie "$IF0" '*' '{"spec":{}}'); attendu reseau.interface.vide "$c" 400 invalid_field
   c=$(modifie "$IF0" '*' '{"spec":{"block_bogon_networks":"false"}}'); attendu reseau.interface.chaine "$c" 400 invalid_field
   si reseau.refus.sans-effet "alias et interface inchangés après tous les refus" "ETag changé" [ "$(etag_de "$AL") $(etag_de "$IF0")" = "$ETA $ETI" ]
+  # Perimeters (ADR-0005) : sans tunnel dans l'image, aucune création n'est admise ; default en lecture seule.
+  PM=$API_PREFIX/enclaves/edge/perimeters
+  poste() { local p=$1 b=$2; shift 2; avec "$TOKR" POST "$p" -H "$JSON" --data-binary "$b" "$@"; }
+  perim() { printf '{"name":"%s","spec":{"bindings":[{"tunnel":"%s","remote_prefixes":["%s"]}],"exposures":[{"interface":"%s","local":"%s"}],"policies":[{"from":"remote","to":"exposures","services":[%s]}]}}' "$@"; }
+  TCP='{"protocol":"tcp","ports":["443"]}'; BONP=$(perim att-perim att-tunnel 10.77.0.0/16 vtnet0 192.168.77.0/24 "$TCP")
+  c=$(avec "$TOKR" GET "$PM"); si reseau.perimeters.liste "200, default seul" "$c, $(compte '"uuid":') objets" [ "$c:$(compte '"name":"default"')" = 200:1 ]
+  c=$(requete POST "$PM" -H "$JSON" --data-binary '{"a":'); attendu reseau.perimeters.sans-session "$c" 401 unauthenticated
+  for m in PUT PATCH DELETE; do
+    b=(-H "$JSON" --data-binary "$BONP"); [ $m = DELETE ] && b=()
+    c=$(avec "$TOKR" $m "$PM/default" -H 'If-Match: *' "${b[@]}"); attendu "reseau.perimeters.default.$m" "$c" 403 read_only
+    c=$(avec "$TOKR" $m "$PM/att-absent" -H 'If-Match: *' "${b[@]}"); attendu "reseau.perimeters.absent.$m" "$c" 404 not_found
+  done
+  c=$(poste "$PM" "$BONP"); attendu reseau.perimeters.tunnel-inconnu "$c" 400 invalid_field
+  c=$(poste "$PM" "$(perim default t 10.77.0.0/16 vtnet0 192.168.77.0/24 "$TCP")"); attendu reseau.perimeters.nom-default "$c" 409 already_exists
+  c=$(poste "$API_PREFIX/enclaves/mgmt/perimeters" "$BONP"); attendu reseau.perimeters.mgmt "$c" 403 read_only
+  c=$(poste "$PM?dry_run=oui" "$BONP"); attendu reseau.perimeters.essai-invalide "$c" 400 invalid_parameter
+  c=$(poste "$PM" '{"name":"att","name":"att"}'); attendu reseau.perimeters.cle-double "$c" 400 invalid_body
+  c=$(poste "$PM" '{"name":"att","spec":{"att":1}}'); attendu reseau.perimeters.champ-inconnu "$c" 400 invalid_body
+  c=$(poste "$PM" "@$TMP/gros"); attendu reseau.perimeters.64k "$c" 413 payload_too_large
+  c=$(printf 'Authorization: Bearer %s\n' "$TOKR" | requete POST "$PM" -H @- -H 'Content-Type: text/plain' --data-binary "$BONP"); attendu reseau.perimeters.type "$c" 415 unsupported_media_type
+  perim_cas() { # perim_cas <id> <champs de perim> : refusé, la valeur reçue n'est jamais rendue
+    local id=$1 c; shift; c=$(poste "$PM" "$(perim "$@")")
+    if [ "$c" = 400 ] && ! grep -q 'att-valeur' "$TMP/corps"; then ok "reseau.perimeters.refus.$id" "400 $(code_probleme)"; else ko "reseau.perimeters.refus.$id" "$c $(head -c 200 "$TMP/corps")"; fi
+  }
+  perim_cas nom-injection 'att-valeur\npass quick all' t 10.77.0.0/16 vtnet0 192.168.77.0/24 "$TCP"
+  perim_cas tunnel-injection att 'att-valeur on lo0' 10.77.0.0/16 vtnet0 192.168.77.0/24 "$TCP"
+  perim_cas distant-injection att t '10.77.0.0/16 to any # att-valeur' vtnet0 192.168.77.0/24 "$TCP"
+  perim_cas distant-tout att t 0.0.0.0/0 vtnet0 192.168.77.0/24 "$TCP"
+  perim_cas distant-hors-reseau att t 10.77.0.1/16 vtnet0 192.168.77.0/24 "$TCP"
+  perim_cas local-injection att t 10.77.0.0/16 vtnet0 '192.168.77.0/24 } att-valeur' "$TCP"
+  perim_cas interface-injection att t 10.77.0.0/16 'vtnet0 att-valeur' 192.168.77.0/24 "$TCP"
+  perim_cas port-injection att t 10.77.0.0/16 vtnet0 192.168.77.0/24 '{"protocol":"tcp","ports":["443 att-valeur"]}'
+  perim_cas port-plage att t 10.77.0.0/16 vtnet0 192.168.77.0/24 '{"protocol":"tcp","ports":["443-80"]}'
+  perim_cas icmp-ports att t 10.77.0.0/16 vtnet0 192.168.77.0/24 '{"protocol":"icmp","ports":["443"]}'
+  perim_cas protocole att t 10.77.0.0/16 vtnet0 192.168.77.0/24 '{"protocol":"esp"}'
+  c=$(avec "$TOKR" GET "$PM"); si reseau.perimeters.sans-effet "default seul après tous les refus" "$c, $(head -c 200 "$TMP/corps")" [ "$c:$(compte '"uuid":')" = 200:1 ]
   # Session par cookie : une écriture exige le jeton anti-CSRF.
   ouvrir_session cookie -c "$TMP/jar-r" -H "Origin: https://$MGMT"; CSRFR=$(sed -n 's/.*"csrf_token":"\([^"]*\)".*/\1/p' "$TMP/corps"); SECRETS+=("$CSRFR"); : > "$TMP/corps"
   c=$(requete PATCH "$AL" -b "$TMP/jar-r" -H "$JSON" -H 'If-Match: *' --data-binary "$BON"); attendu reseau.csrf.absent "$c" 403 csrf_failed
   c=$(printf '%s: %s\n' "$H_CSRF" "$CSRFR" | requete PATCH "$AL?dry_run=true" -b "$TMP/jar-r" -H @- -H "$JSON" -H "If-Match: $ETA" --data-binary "$BON"); attendu reseau.csrf.temoin "$c" 200
+  c=$(requete POST "$PM" -b "$TMP/jar-r" -H "$JSON" --data-binary "$BONP"); attendu reseau.perimeters.csrf "$c" 403 csrf_failed
   printf '%s: %s\n' "$H_CSRF" "$CSRFR" | requete DELETE "$API_PREFIX/session" -b "$TMP/jar-r" -H @- >/dev/null; CSRFR=""; shred -u "$TMP/jar-r"
   # Essai à blanc : répond comme une écriture, n'écrit rien.
   c=$(modifie "$AL?dry_run=true" "$ETA" "$BON"); te=$(entete etag)
@@ -1708,7 +1748,7 @@ if joue json; then
     EXIGES="$EXIGES request.refused.*cause=$k"
   done
 fi
-joue reseau && EXIGES="$EXIGES network.alias.changed network.alias.refused network.interface.changed network.interface.refused"
+joue reseau && EXIGES="$EXIGES network.alias.changed network.alias.refused network.interface.changed network.interface.refused network.perimeter.refused"
 ROB=0; joue robustesse && ROB=1
 joue auth && EXIGES="$EXIGES session.refused session.limited session.limited.*key=user session.limited.*key=origin"
 {
