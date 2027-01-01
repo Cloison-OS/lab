@@ -214,6 +214,7 @@ func muettes(args []string) {
 	c.drapeaux(fs)
 	n := fs.Int("n", 8, "connexions")
 	duree := fs.Duration("duree", 20*time.Second, "attente maximale de la fermeture")
+	ecart := fs.Duration("ecart", 0, "délai entre deux ouvertures ; chaque durée part alors de la sienne")
 	avecTLS := fs.Bool("tls", false, "faire la poignée de main TLS, puis se taire")
 	_ = fs.Parse(args)
 	c.verifier(*avecTLS)
@@ -227,6 +228,11 @@ func muettes(args []string) {
 	ouvertes, echecs := 0, 0
 	var wg sync.WaitGroup
 	for i := 0; i < *n; i++ {
+		t0 := t0
+		if *ecart > 0 {
+			time.Sleep(*ecart)
+			t0 = time.Now()
+		}
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
