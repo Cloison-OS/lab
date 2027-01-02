@@ -1480,12 +1480,12 @@ if joue robustesse; then
     # ReadHeaderTimeout de 5 s), en deçà de l'inactivité du relais, 2 min.
     # Poignée de main TLS en 5 s de bout en bout (décision du 2026-12-27, cloisonos#70) : une
     # connexion qui n'entame pas (muettes.tcp) ou ne termine pas (poignee.entamee) sa poignée de
-    # main est fermée en 5 s. Mesure stricte sur une connexion seule : avec plusieurs connexions
-    # muettes simultanées, le réseau QEMU du banc retarde la fermeture de certaines d'environ
-    # 10 s (constaté le 2026-12-28 : 5 s pour toutes en local, sans QEMU, relais et API
-    # identiques) ; muettes.tcp.16 garde donc la borne large de 20 s.
+    # main est fermée en 5 s. Les 16 connexions sont ouvertes une à une : l'écouteur de QEMU n'a
+    # qu'une place d'attente. Ouvertes d'un coup, certaines n'atteignent jamais la VM ; Linux les
+    # dit pourtant établies (SYN cookies), et l'outil ne les voit fermées qu'à son keepalive, 15 s
+    # plus tard : la mesure portait alors sur le poste, pas sur le relais.
     muettes robustesse.muettes.tcp 7000 -n 1 -duree 30s
-    muettes robustesse.muettes.tcp.16 20000 -n 16 -duree 30s
+    muettes robustesse.muettes.tcp.16 7000 -n 16 -duree 30s -ecart 50ms
     t0=$(maintenant_ms)
     ( exec 3<>"/dev/tcp/127.0.0.1/$HP" && printf '\026\003\001\001\000\001' >&3 && timeout 30 cat <&3 > /dev/null ) 2> /dev/null || true
     d=$(( $(maintenant_ms) - t0 ))
